@@ -33,8 +33,9 @@ import (
 
 // An IndexWriter creates an on-disk index corresponding to a set of files.
 type IndexWriter struct {
-	LogSkip bool // log information about skipped files
-	Verbose bool // log status using package log
+	LogSkip             bool // log information about skipped files
+	Verbose             bool // log status using package log
+	MaxDistinctTrigrams int  // 0 uses defaultMaxDistinctTrigrams; <0 disables the cap
 
 	trigram *sparse.Set // trigrams for the current file
 	buf     [8]byte     // scratch buffer
@@ -90,14 +91,16 @@ func makePostEntry(trigram, fileid uint32) postEntry {
 // A file is assumed not to be text files (and thus not indexed)
 // if it contains an invalid UTF-8 sequences, if it is longer than maxFileLength
 // bytes, if it contains more than maxLongLineRatio lines longer than maxLineLen bytes,
+// if it contains more than maxDistinctTrigrams distinct trigrams regardless of size,
 // or if it contains more than maxTextTrigrams distinct trigrams AND
 // it has a ratio of trigrams to filesize > maxTrigramRatio.
 const (
-	maxFileLen       = 1 << 25
-	maxLineLen       = 2000
-	maxLongLineRatio = 0.1
-	maxTextTrigrams  = 20000
-	maxTrigramRatio  = 0.1
+	maxFileLen                 = 1 << 25
+	maxLineLen                 = 2000
+	maxLongLineRatio           = 0.1
+	maxTextTrigrams            = 20000
+	defaultMaxDistinctTrigrams = 100000
+	maxTrigramRatio            = 0.1
 )
 
 // AddPaths adds the given paths to the index's list of paths.
@@ -132,6 +135,10 @@ func (ix *IndexWriter) Add(name string, f io.Reader) string {
 		longLines  = 0
 		skipReason = "" //nolint
 	)
+	maxDistinct := ix.MaxDistinctTrigrams
+	if maxDistinct == 0 {
+		maxDistinct = defaultMaxDistinctTrigrams
+	}
 
 	for {
 		tv = (tv << 8) & (1<<24 - 1)
@@ -156,6 +163,13 @@ func (ix *IndexWriter) Add(name string, f io.Reader) string {
 		tv |= uint32(c)
 		if n++; n >= 3 {
 			ix.trigram.Add(tv)
+			if maxDistinct > 0 && ix.trigram.Len() > maxDistinct {
+				skipReason = fmt.Sprintf("Too many distinct trigrams (>%d), probably encoded or generated data", maxDistinct)
+				if ix.LogSkip {
+					log.Printf("%s: %s\n", name, skipReason)
+				}
+				return skipReason
+			}
 		}
 		if !validUTF8((tv>>8)&0xFF, tv&0xFF) {
 			skipReason = "Invalid UTF-8"

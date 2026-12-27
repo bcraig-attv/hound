@@ -178,3 +178,51 @@ func TestHeap(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxDistinctTrigramsCap(t *testing.T) {
+	f, err := os.CreateTemp("", "index-trigram-cap-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+
+	// Pad past 2 MB so trigram/size stays below maxTrigramRatio (0.1) and only the cap triggers.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var blob bytes.Buffer
+	blob.Grow(2_000_000)
+	count := 0
+	for a := 0; a < len(alphabet) && count < defaultMaxDistinctTrigrams+5000; a++ {
+		for b := 0; b < len(alphabet) && count < defaultMaxDistinctTrigrams+5000; b++ {
+			for c := 0; c < len(alphabet) && count < defaultMaxDistinctTrigrams+5000; c++ {
+				blob.WriteByte(alphabet[a])
+				blob.WriteByte(alphabet[b])
+				blob.WriteByte(alphabet[c])
+				blob.WriteByte('\n')
+				count++
+			}
+		}
+	}
+	for blob.Len() < 2_000_000 {
+		blob.WriteString("repeated normal source line\n")
+	}
+
+	ix := Create(f.Name())
+	if reason := ix.Add("blob.ipynb", bytes.NewReader(blob.Bytes())); reason == "" {
+		t.Fatalf("expected file with >%d distinct trigrams to be skipped", defaultMaxDistinctTrigrams)
+	}
+
+	var normal bytes.Buffer
+	for i := 0; i < 5000; i++ {
+		normal.WriteString("func handleRequest(ctx context.Context) error { return nil }\n")
+	}
+	if reason := ix.Add("normal.go", bytes.NewReader(normal.Bytes())); reason != "" {
+		t.Fatalf("expected normal large file to be indexed, got skip reason %q", reason)
+	}
+
+	ix.MaxDistinctTrigrams = -1
+	if reason := ix.Add("allowed-when-disabled.ipynb", bytes.NewReader(blob.Bytes())); reason != "" {
+		t.Fatalf("expected file to be indexed with cap disabled, got %q", reason)
+	}
+	ix.Flush()
+	ix.Close()
+}
