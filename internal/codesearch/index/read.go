@@ -233,6 +233,10 @@ type postReader struct {
 
 func (r *postReader) init(ix *Index, trigram uint32, restrict []uint32) {
 	count, offset := ix.findList(trigram)
+	r.initAt(ix, count, offset, restrict)
+}
+
+func (r *postReader) initAt(ix *Index, count int, offset uint32, restrict []uint32) {
 	if count == 0 {
 		return
 	}
@@ -264,7 +268,11 @@ func (r *postReader) next() bool {
 				i++
 			}
 			r.restrict = r.restrict[i:]
-			if len(r.restrict) == 0 || r.restrict[0] != r.fileid {
+			if len(r.restrict) == 0 {
+				r.fileid = ^uint32(0)
+				return false
+			}
+			if r.restrict[0] != r.fileid {
 				continue
 			}
 		}
@@ -283,9 +291,21 @@ func (ix *Index) PostingList(trigram uint32) []uint32 {
 }
 
 func (ix *Index) postingList(trigram uint32, restrict []uint32) []uint32 {
+	count, offset := ix.findList(trigram)
+	return ix.postingListAt(count, offset, restrict)
+}
+
+func (ix *Index) postingListAt(count int, offset uint32, restrict []uint32) []uint32 {
+	if count == 0 || (restrict != nil && len(restrict) == 0) {
+		return nil
+	}
 	var r postReader
-	r.init(ix, trigram, restrict)
-	x := make([]uint32, 0, r.max())
+	r.initAt(ix, count, offset, restrict)
+	capHint := r.max()
+	if restrict != nil && len(restrict) < capHint {
+		capHint = len(restrict)
+	}
+	x := make([]uint32, 0, capHint)
 	for r.next() {
 		x = append(x, r.fileid)
 	}
@@ -297,8 +317,16 @@ func (ix *Index) PostingAnd(list []uint32, trigram uint32) []uint32 {
 }
 
 func (ix *Index) postingAnd(list []uint32, trigram uint32, restrict []uint32) []uint32 {
+	count, offset := ix.findList(trigram)
+	return ix.postingAndAt(list, count, offset, restrict)
+}
+
+func (ix *Index) postingAndAt(list []uint32, count int, offset uint32, restrict []uint32) []uint32 {
+	if len(list) == 0 || count == 0 || (restrict != nil && len(restrict) == 0) {
+		return list[:0]
+	}
 	var r postReader
-	r.init(ix, trigram, restrict)
+	r.initAt(ix, count, offset, restrict)
 	x := list[:0]
 	i := 0
 	for r.next() {
@@ -306,9 +334,15 @@ func (ix *Index) postingAnd(list []uint32, trigram uint32, restrict []uint32) []
 		for i < len(list) && list[i] < fileid {
 			i++
 		}
-		if i < len(list) && list[i] == fileid {
+		if i >= len(list) {
+			break
+		}
+		if list[i] == fileid {
 			x = append(x, fileid)
 			i++
+			if i >= len(list) {
+				break
+			}
 		}
 	}
 	return x
@@ -357,15 +391,50 @@ func (ix *Index) postingQuery(q *Query, restrict []uint32) (ret []uint32) {
 		}
 		return list
 	case QAnd:
-		for _, t := range q.Trigram {
+		if len(q.Trigram) == 1 {
+			t := q.Trigram[0]
 			tri := uint32(t[0])<<16 | uint32(t[1])<<8 | uint32(t[2])
-			if list == nil {
-				list = ix.postingList(tri, restrict)
-			} else {
-				list = ix.postingAnd(list, tri, restrict)
-			}
+			list = ix.postingList(tri, restrict)
 			if len(list) == 0 {
 				return nil
+			}
+		} else if len(q.Trigram) > 1 {
+			type postingMeta struct {
+				count  int
+				offset uint32
+			}
+			var stackBuf [32]postingMeta
+			metas := stackBuf[:0]
+			if len(q.Trigram) > len(stackBuf) {
+				metas = make([]postingMeta, 0, len(q.Trigram))
+			}
+			for _, t := range q.Trigram {
+				tri := uint32(t[0])<<16 | uint32(t[1])<<8 | uint32(t[2])
+				count, offset := ix.findList(tri)
+				if count == 0 {
+					return nil
+				}
+				metas = append(metas, postingMeta{count: count, offset: offset})
+			}
+			// Intersect rarest posting lists first to shrink candidates early.
+			for i := 1; i < len(metas); i++ {
+				m := metas[i]
+				j := i - 1
+				for j >= 0 && metas[j].count > m.count {
+					metas[j+1] = metas[j]
+					j--
+				}
+				metas[j+1] = m
+			}
+			list = ix.postingListAt(metas[0].count, metas[0].offset, restrict)
+			if len(list) == 0 {
+				return nil
+			}
+			for _, m := range metas[1:] {
+				list = ix.postingAndAt(list, m.count, m.offset, nil)
+				if len(list) == 0 {
+					return nil
+				}
 			}
 		}
 		for _, sub := range q.Sub {
