@@ -226,13 +226,16 @@ func (n *Index) SearchContext(ctx context.Context, pat string, opt *SearchOption
 	}
 
 	var (
-		g                grepper
+		g                *grepper
 		results          []*FileMatch
 		filesOpened      int
 		filesFound       int
 		filesCollected   int
 		matchesCollected int
 	)
+	defer func() {
+		releaseGrepper(g)
+	}()
 
 	var fre *regexp.Regexp
 	if opt.FileRegexp != "" {
@@ -275,6 +278,9 @@ func (n *Index) SearchContext(ctx context.Context, pat string, opt *SearchOption
 		}
 
 		filesOpened++
+		if g == nil {
+			g = acquireGrepper()
+		}
 		if err := g.grepFile(filepath.Join(n.Ref.dir, "raw", name), re, int(opt.LinesOfContext),
 			func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error) {
 				if err := ctx.Err(); err != nil {

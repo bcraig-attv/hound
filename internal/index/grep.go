@@ -5,14 +5,44 @@ import (
 	"compress/gzip"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/hound-search/hound/internal/codesearch/regexp"
 )
 
-var nl = []byte{'\n'}
+const (
+	defaultGrepBufSize   = 64 << 10
+	maxPooledGrepBufSize = 1 << 20
+)
+
+var (
+	nl = []byte{'\n'}
+
+	grepperPool = sync.Pool{
+		New: func() any {
+			return &grepper{}
+		},
+	}
+)
 
 type grepper struct {
 	buf []byte
+	gz  *gzip.Reader
+}
+
+func acquireGrepper() *grepper {
+	return grepperPool.Get().(*grepper)
+}
+
+func releaseGrepper(g *grepper) {
+	if g == nil {
+		return
+	}
+	// Drop oversized buffers so an unusually large file does not stay pinned in the pool.
+	if cap(g.buf) > maxPooledGrepBufSize {
+		g.buf = nil
+	}
+	grepperPool.Put(g)
 }
 
 func countLines(b []byte) int {
@@ -36,18 +66,22 @@ func (g *grepper) grepFile(filename string, re *regexp.Regexp, nctx int,
 	}
 	defer func() { _ = r.Close() }()
 
-	c, err := gzip.NewReader(r)
-	if err != nil {
+	if g.gz == nil {
+		g.gz, err = gzip.NewReader(r)
+		if err != nil {
+			return err
+		}
+	} else if err := g.gz.Reset(r); err != nil {
 		return err
 	}
-	defer func() { _ = c.Close() }()
+	defer func() { _ = g.gz.Close() }()
 
-	return g.grep(c, re, nctx, fn)
+	return g.grep(g.gz, re, nctx, fn)
 }
 
 func (g *grepper) fillFrom(r io.Reader) ([]byte, error) {
 	if g.buf == nil {
-		g.buf = make([]byte, 1<<20)
+		g.buf = make([]byte, defaultGrepBufSize)
 	}
 
 	off := 0

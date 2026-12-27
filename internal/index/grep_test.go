@@ -2,8 +2,12 @@ package index
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hound-search/hound/internal/codesearch/regexp"
@@ -291,4 +295,84 @@ func TestContext(t *testing.T) {
 		}, [][]string{
 			[]string{"second", "third"},
 		})
+}
+
+func TestGrepperPoolAndGzipReuse(t *testing.T) {
+	dir := t.TempDir()
+	writeGzip := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := gzip.NewWriter(f)
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	p1 := writeGzip("a.gz", "alpha\nbeta needle\ngamma\n")
+	p2 := writeGzip("b.gz", "one\ntwo\nthree needle\n")
+
+	re, err := regexp.Compile("(?m)needle")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify sequential gzip.Reader reuse on a single grepper instance.
+	g := acquireGrepper()
+	var lines []string
+	for _, p := range []string{p1, p2} {
+		if err := g.grepFile(p, re, 0, func(line []byte, lineno int, before, after [][]byte) (bool, error) {
+			lines = append(lines, fmt.Sprintf("%s:%d", string(line), lineno))
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(lines) != 2 || lines[0] != "beta needle:2" || lines[1] != "three needle:3" {
+		t.Fatalf("unexpected matches across gzip reuse: %v", lines)
+	}
+
+	// Oversized buffer must be cleared on release so it is not pinned in the pool.
+	g.buf = make([]byte, maxPooledGrepBufSize+1)
+	releaseGrepper(g)
+	if g.buf != nil {
+		t.Fatalf("expected oversized grepper buffer to be cleared on release")
+	}
+
+	// Exercise concurrent pool acquire/grepFile/release under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			p := p1
+			if id%2 == 1 {
+				p = p2
+			}
+			for j := 0; j < 20; j++ {
+				gp := acquireGrepper()
+				hits := 0
+				err := gp.grepFile(p, re, 1, func(line []byte, lineno int, before, after [][]byte) (bool, error) {
+					hits++
+					return true, nil
+				})
+				releaseGrepper(gp)
+				if err != nil || hits != 1 {
+					t.Errorf("concurrent grepFile err=%v hits=%d", err, hits)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }
