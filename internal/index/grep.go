@@ -9,6 +9,8 @@ import (
 	"github.com/hound-search/hound/internal/codesearch/regexp"
 )
 
+const defaultGrepChunkSize = 64 << 10
+
 var nl = []byte{'\n'}
 
 type grepper struct {
@@ -43,28 +45,6 @@ func (g *grepper) grepFile(filename string, re *regexp.Regexp, nctx int,
 	defer func() { _ = c.Close() }()
 
 	return g.grep(c, re, nctx, fn)
-}
-
-func (g *grepper) fillFrom(r io.Reader) ([]byte, error) {
-	if g.buf == nil {
-		g.buf = make([]byte, 1<<20)
-	}
-
-	off := 0
-	for {
-		n, err := io.ReadFull(r, g.buf[off:])
-		if err == io.ErrUnexpectedEOF || err == io.EOF {
-			return g.buf[:off+n], nil
-		} else if err != nil {
-			return nil, err
-		}
-
-		// grow the storage
-		buf := make([]byte, len(g.buf)*2)
-		copy(buf, g.buf)
-		g.buf = buf
-		off += n
-	}
 }
 
 func lastNLines(buf []byte, n int) [][]byte {
@@ -110,62 +90,137 @@ func firstNLines(buf []byte, n int) [][]byte {
 	return r
 }
 
-// Unlike the version in codesearch, this one does not operate on chunks.
-// The downside is that we have to have the whole file in memory to do the
-// grep. Fortunately, we limit the size of files that get indexed anyway.
-// 10M files tend to not be source code.
+func findScanEnd(buf []byte, scanStart, n, nctx int) int {
+	nlSeen := 0
+	for i := n - 1; i >= scanStart; i-- {
+		if buf[i] == '\n' {
+			nlSeen++
+			if nlSeen == nctx+1 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+func findKeepStart(buf []byte, beforeStart, scanEnd, nctx int) int {
+	if nctx == 0 || scanEnd <= beforeStart {
+		return scanEnd
+	}
+	nlSeen := 0
+	for i := scanEnd - 2; i >= beforeStart; i-- {
+		if buf[i] == '\n' {
+			nlSeen++
+			if nlSeen == nctx {
+				return i + 1
+			}
+		}
+	}
+	return beforeStart
+}
+
+// Slices passed to fn alias g.buf and are only valid during the callback.
 func (g *grepper) grep(
 	r io.Reader,
 	re *regexp.Regexp,
 	nctx int,
 	fn func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error)) error {
 
-	buf, err := g.fillFrom(r)
-	if err != nil {
-		return err
+	if g.buf == nil {
+		g.buf = make([]byte, defaultGrepChunkSize)
 	}
 
+	n := 0
+	scanStart := 0
+	beforeStart := 0
 	lineno := 0
+	eof := false
+
 	for {
-		if len(buf) == 0 {
+		for !eof && n < len(g.buf) {
+			readN, err := r.Read(g.buf[n:])
+			n += readN
+			if err == io.EOF {
+				eof = true
+			} else if err != nil {
+				return err
+			}
+		}
+
+		var scanEnd int
+		if eof {
+			scanEnd = n
+		} else {
+			scanEnd = findScanEnd(g.buf, scanStart, n, nctx)
+			if scanEnd < 0 {
+				if n == len(g.buf) {
+					buf := make([]byte, len(g.buf)*2)
+					copy(buf, g.buf[:n])
+					g.buf = buf
+				}
+				continue
+			}
+		}
+
+		pos := scanStart
+		for pos < scanEnd {
+			var chunk []byte
+			if eof {
+				chunk = g.buf[pos:scanEnd]
+			} else {
+				// Exclude the trailing '\n' at scanEnd-1 so patterns like "^"
+				// do not match a phantom empty line before the next chunk.
+				chunk = g.buf[pos : scanEnd-1]
+			}
+
+			m := re.Match(chunk, true, eof)
+			if m < 0 {
+				lineno += countLines(g.buf[pos:scanEnd])
+				break
+			}
+
+			absM := pos + m
+			str := pos + bytes.LastIndexByte(g.buf[pos:absM], '\n') + 1
+			end := absM + 1
+			if end > n {
+				end = n
+			}
+
+			lineno += countLines(g.buf[pos:str])
+
+			var beforeSlice []byte
+			if str > beforeStart {
+				endl := str - 1
+				if endl > beforeStart {
+					beforeSlice = g.buf[beforeStart:endl]
+				}
+			}
+
+			more, err := fn(
+				bytes.TrimRight(g.buf[str:end], "\n"),
+				lineno+1,
+				lastNLines(beforeSlice, nctx),
+				firstNLines(g.buf[end:n], nctx))
+			if err != nil {
+				return err
+			}
+			if !more {
+				return nil
+			}
+
+			lineno++
+			pos = end
+			beforeStart = end
+		}
+
+		if eof {
 			return nil
 		}
 
-		m := re.Match(buf, true, true)
-		if m < 0 {
-			return nil
-		}
-
-		// start of matched line.
-		str := bytes.LastIndex(buf[:m], nl) + 1
-
-		//end of previous line
-		endl := str - 1
-		if endl < 0 {
-			endl = 0
-		}
-
-		//end of current line
-		end := m + 1
-		if end > len(buf) {
-			end = len(buf)
-		}
-
-		lineno += countLines(buf[:str])
-
-		more, err := fn(
-			bytes.TrimRight(buf[str:end], "\n"),
-			lineno+1,
-			lastNLines(buf[:endl], nctx),
-			firstNLines(buf[end:], nctx))
-		if err != nil {
-			return err
-		}
-		if !more {
-			return nil
-		}
-
-		lineno++
-		buf = buf[end:]
+		keepStart := findKeepStart(g.buf, beforeStart, scanEnd, nctx)
+		copy(g.buf, g.buf[keepStart:n])
+		n -= keepStart
+		scanStart = scanEnd - keepStart
+		beforeStart = 0
 	}
 }

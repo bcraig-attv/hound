@@ -52,15 +52,96 @@ func GenBuf(n int) []byte {
 	return b
 }
 
-func TestFillFrom(t *testing.T) {
-	var g grepper
-	// this is to force buffer growth
-	g.buf = make([]byte, 2)
+func TestStreamingGrepChunkBoundaries(t *testing.T) {
+	// Build a realistic multi-line document with empty lines, consecutive matches,
+	// matches spanning chunk boundaries, and a line longer than the initial chunk.
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		switch i {
+		case 1:
+			sb.WriteString("needle-first\n")
+		case 5, 6:
+			fmt.Fprintf(&sb, "line-%02d needle consecutive\n", i)
+		case 12:
+			sb.WriteString("\n")
+		case 20:
+			sb.WriteString(strings.Repeat("x", 120) + " needle-long " + strings.Repeat("y", 120) + "\n")
+		case 40:
+			sb.WriteString("needle-last-no-newline")
+		default:
+			fmt.Fprintf(&sb, "line-%02d filler text\n", i)
+		}
+	}
+	doc := []byte(sb.String())
 
-	d := GenBuf(1024)
-	b, _ := g.fillFrom(bytes.NewBuffer(d))
-	if !bytes.Equal(d, b) {
-		t.Errorf("filled buffer doesn't match original: len=%d & len=%d", len(d), len(b))
+	type rec struct {
+		line   string
+		lineno int
+		before string
+		after  string
+	}
+	runWithBuf := func(bufSize int, pat string, nctx int, stopAfter int) []rec {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := grepper{buf: make([]byte, bufSize)}
+		var out []rec
+		err = g.grep(bytes.NewReader(doc), re, nctx, func(line []byte, lineno int, before, after [][]byte) (bool, error) {
+			out = append(out, rec{
+				line:   string(line),
+				lineno: lineno,
+				before: formatLinesFromBytes(before),
+				after:  formatLinesFromBytes(after),
+			})
+			if stopAfter > 0 && len(out) >= stopAfter {
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	for _, pat := range []string{"(?m)needle", "(?m)^", "(?m)last-no-newline$"} {
+		for _, nctx := range []int{0, 1, 2, 5} {
+			want := runWithBuf(len(doc)*2, pat, nctx, 0)
+			for _, chunkSize := range []int{8, 16, 37, 64, 256} {
+				got := runWithBuf(chunkSize, pat, nctx, 0)
+				if len(got) != len(want) {
+					t.Fatalf("pat=%q nctx=%d chunk=%d: got %d matches, want %d", pat, nctx, chunkSize, len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("pat=%q nctx=%d chunk=%d match[%d]:\n got=%+v\nwant=%+v", pat, nctx, chunkSize, i, got[i], want[i])
+					}
+				}
+			}
+		}
+	}
+
+	// Verify early termination stops reading the underlying reader.
+	bigDoc := bytes.Repeat([]byte("match line\n"), 20000)
+	re, err := regexp.Compile("(?m)match")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bytes.NewReader(bigDoc)
+	g := grepper{buf: make([]byte, 4096)}
+	hits := 0
+	if err := g.grep(br, re, 1, func(line []byte, lineno int, before, after [][]byte) (bool, error) {
+		hits++
+		return hits < 3, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 3 {
+		t.Fatalf("expected 3 hits, got %d", hits)
+	}
+	if br.Len() == 0 {
+		t.Fatalf("expected streaming grep to stop reading before EOF")
 	}
 }
 
