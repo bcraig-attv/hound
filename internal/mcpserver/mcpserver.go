@@ -1,10 +1,8 @@
 // Package mcpserver exposes Hound's search index to AI agents through the
-// Model Context Protocol (streamable HTTP transport, mounted at /mcp).
+// Model Context Protocol (stateless streamable HTTP transport, mounted at /mcp).
 //
-// Every tool returns structured content with a declared output schema, plus
-// a serialized JSON text fallback supplied by the SDK. Results never
-// include paths on the server's filesystem: repositories are identified by
-// their configured name and files by repo-relative paths, always with
+// Results never include paths on the server's filesystem: repositories are
+// identified by their configured name and files by repo-relative paths with
 // forward slashes regardless of the server's OS.
 package mcpserver
 
@@ -22,27 +20,43 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	csregexp "github.com/hound-search/hound/internal/codesearch/regexp"
+	"github.com/hound-search/hound/internal/config"
 	"github.com/hound-search/hound/internal/index"
 	"github.com/hound-search/hound/internal/searcher"
 )
 
 const (
-	defaultPath        = "/mcp"
+	defaultPath               = "/mcp"
+	maxInlineInstructionRepos = 20
+
 	defaultContext     = 2
 	maxContext         = 20
 	defaultMaxFiles    = 50
-	maxMaxFiles        = 500
-	defaultMaxMatches  = 200
-	maxMaxMatches      = 5000
-	maxSearchBytes     = 120 * 1024
-	maxReadBytes       = 512 * 1024
-	defaultListFiles   = 500
-	maxListFiles       = 5000
-	sessionIdleTimeout = 30 * time.Minute
-	re2SyntaxURL       = "https://github.com/google/re2/wiki/Syntax"
+	maxMaxFiles        = 200
+	defaultMaxMatches  = 15
+	maxMaxMatches      = 100
+	maxMatchLineChars  = 300
+	maxSearchBytes     = 36 * 1024
+	maxSearchWireBytes = 48 * 1024
+	maxPathsBytes      = 32 * 1024
+	maxOmittedRepos    = 20
+
+	defaultReadLines = 250
+	maxReadBytes     = 40 * 1024
+	maxReadLineChars = 1000
+
+	defaultListReposLimit = 50
+	maxListReposLimit     = 200
+	maxListReposBytes     = 11 * 1024
+
+	maxFuzzySuggestions = 5
+	perRepoMaxResults   = 5000
 )
 
 // Server adapts a set of hound searchers to MCP tools.
@@ -53,105 +67,133 @@ type Server struct {
 // --- tool inputs ---
 
 type SearchArgs struct {
-	Query        string   `json:"query" jsonschema:"Regular expression (RE2 syntax) to search for. Use literal=true to search for exact text instead."`
-	Repos        []string `json:"repos,omitempty" jsonschema:"Repository names to search (see list_repos). Omit or leave empty to search every repository."`
-	Files        string   `json:"files,omitempty" jsonschema:"Only search files whose repo-relative path matches this regular expression, e.g. \\.go$ or ^src/api/"`
-	ExcludeFiles string   `json:"exclude_files,omitempty" jsonschema:"Skip files whose path matches this regular expression, e.g. _test\\.go$|/vendor/"`
-	IgnoreCase   bool     `json:"ignore_case,omitempty" jsonschema:"Case-insensitive match. Default false."`
-	Literal      bool     `json:"literal,omitempty" jsonschema:"Treat query as a literal string rather than a regular expression. Default false."`
-	Context      *int     `json:"context,omitempty" jsonschema:"Lines of context before and after each match (0-20). Default 2."`
-	MaxFiles     int      `json:"max_files,omitempty" jsonschema:"Maximum matching files to return per repository (1-500). Default 50."`
-	MaxMatches   int      `json:"max_matches,omitempty" jsonschema:"Maximum matching lines to return per repository (1-5000). Default 200."`
-}
-
-type ListReposArgs struct{}
-
-type ListFilesArgs struct {
-	Repo    string `json:"repo" jsonschema:"Repository name (see list_repos)."`
-	Pattern string `json:"pattern,omitempty" jsonschema:"Optional regular expression; only paths matching it are returned, e.g. handler.*\\.go$ or (?i)readme"`
-	Max     int    `json:"max,omitempty" jsonschema:"Maximum number of paths to return (1-5000). Default 500."`
+	Query                string   `json:"query,omitempty" jsonschema:"RE2 regular expression (required unless mode is paths). Set literal=true for exact text."`
+	Mode                 string   `json:"mode,omitempty" jsonschema:"Output mode: matches (default), files, counts, or paths."`
+	Repos                []string `json:"repos,omitempty" jsonschema:"Repository names to search. Omit to search all repositories."`
+	Files                string   `json:"files,omitempty" jsonschema:"RE2 regex restricting repo-relative file paths, e.g. \\.go$ or ^src/."`
+	ExcludeFiles         string   `json:"exclude_files,omitempty" jsonschema:"RE2 regex skipping matching file paths, e.g. _test\\.go$|^vendor/."`
+	IgnoreCase           bool     `json:"ignore_case,omitempty" jsonschema:"Case-insensitive search. Default false."`
+	Literal              bool     `json:"literal,omitempty" jsonschema:"Treat query as literal text rather than RE2 regex. Default false."`
+	Context              *int     `json:"context,omitempty" jsonschema:"Context lines before/after each match (0-20). Default 2."`
+	MaxFiles             int      `json:"max_files,omitempty" jsonschema:"Maximum matching files to return (1-200). Default 50."`
+	MaxMatches           int      `json:"max_matches,omitempty" jsonschema:"Maximum matches per file (1-100). Default 15."`
+	FileOffset           int      `json:"file_offset,omitempty" jsonschema:"Skip first N matching files for pagination (>=0). Default 0."`
+	ExcludeAutoGenerated *bool    `json:"exclude_auto_generated,omitempty" jsonschema:"Skip auto-generated files. Default true."`
+	IncludeURLs          bool     `json:"include_urls,omitempty" jsonschema:"Include source URLs for files and matches. Default false."`
+	IncludeStats         bool     `json:"include_stats,omitempty" jsonschema:"Include search duration and files-opened stats. Default false."`
 }
 
 type ReadFileArgs struct {
-	Repo      string `json:"repo" jsonschema:"Repository name (see list_repos)."`
-	Path      string `json:"path" jsonschema:"Repo-relative file path, exactly as returned by search or list_files."`
-	StartLine int    `json:"start_line,omitempty" jsonschema:"First line to return (1-based). Default 1."`
-	EndLine   int    `json:"end_line,omitempty" jsonschema:"Last line to return (inclusive). Default: end of file."`
+	Repo        string `json:"repo" jsonschema:"Repository name (see list_repos)."`
+	Path        string `json:"path" jsonschema:"Repo-relative file path."`
+	StartLine   int    `json:"start_line,omitempty" jsonschema:"First line to return (1-based). Default 1."`
+	EndLine     int    `json:"end_line,omitempty" jsonschema:"Last line to return (inclusive). Default start_line + 249."`
+	LineNumbers *bool  `json:"line_numbers,omitempty" jsonschema:"Prefix lines with 1-based line numbers. Default true."`
+	IncludeURL  bool   `json:"include_url,omitempty" jsonschema:"Include source URL for the file. Default false."`
+}
+
+type ListReposArgs struct {
+	Pattern           string `json:"pattern,omitempty" jsonschema:"Case-insensitive substring filter over name, display_name, and url."`
+	Limit             int    `json:"limit,omitempty" jsonschema:"Maximum repositories to return (1-200). Default 50."`
+	Offset            int    `json:"offset,omitempty" jsonschema:"Pagination offset (>=0). Default 0."`
+	IncludeExclusions bool   `json:"include_exclusions,omitempty" jsonschema:"Include excluded file counts and reasons per repository. Default false."`
 }
 
 type ReindexArgs struct {
-	Repos []string `json:"repos,omitempty" jsonschema:"Repository names to reindex. Omit to reindex every repository."`
+	Repos []string `json:"repos,omitempty" jsonschema:"Repository names to reindex."`
+	All   bool     `json:"all,omitempty" jsonschema:"Set true to reindex all repositories when >20 repositories are configured."`
 }
 
 // --- tool outputs ---
 
-type Match struct {
-	Line   int      `json:"line" jsonschema:"1-based line number of the matching line"`
-	Text   string   `json:"text" jsonschema:"the matching line"`
-	Before []string `json:"before,omitempty" jsonschema:"context lines immediately before the match"`
-	After  []string `json:"after,omitempty" jsonschema:"context lines immediately after the match"`
+type SearchHunk struct {
+	StartLine int      `json:"start_line"`
+	EndLine   int      `json:"end_line"`
+	Lines     []string `json:"lines"`
 }
 
 type FileMatches struct {
-	Path          string  `json:"path" jsonschema:"repo-relative file path"`
-	AutoGenerated bool    `json:"auto_generated,omitempty" jsonschema:"true if the file is marked as auto-generated"`
-	Matches       []Match `json:"matches"`
+	Path          string       `json:"path"`
+	URL           string       `json:"url,omitempty"`
+	AutoGenerated bool         `json:"auto_generated,omitempty"`
+	MatchCount    int          `json:"match_count,omitempty"`
+	MoreMatches   int          `json:"more_matches,omitempty"`
+	Hunks         []SearchHunk `json:"hunks,omitempty"`
 }
 
 type RepoMatches struct {
 	Repo             string        `json:"repo"`
-	Rev              string        `json:"rev" jsonschema:"revision the index was built from"`
-	FilesWithMatches int           `json:"files_with_matches" jsonschema:"number of files that matched, which may exceed the number of files returned"`
-	Files            []FileMatches `json:"files"`
+	Rev              string        `json:"rev,omitempty"`
+	FilesWithMatches int           `json:"files_with_matches"`
+	Files            []FileMatches `json:"files,omitempty"`
+}
+
+type OmittedRepo struct {
+	Repo             string `json:"repo"`
+	FilesWithMatches int    `json:"files_with_matches"`
+}
+
+type SearchStats struct {
+	DurationMs       int64 `json:"duration_ms"`
+	FilesOpened      int   `json:"files_opened"`
+	ReposWithMatches int   `json:"repos_with_matches"`
 }
 
 type SearchResult struct {
-	Query         string        `json:"query"`
-	ReposSearched []string      `json:"repos_searched"`
-	Results       []RepoMatches `json:"results" jsonschema:"one entry per repository that had at least one match"`
-	Notes         []string      `json:"notes,omitempty" jsonschema:"hints when output was limited, e.g. how to narrow the search"`
-}
-
-type RepoInfo struct {
-	Name               string    `json:"name" jsonschema:"repository name to use in other tools"`
-	URL                string    `json:"url,omitempty" jsonschema:"configured source url of the repository; omitted for repositories indexed from the server's own filesystem"`
-	Vcs                string    `json:"vcs"`
-	Rev                string    `json:"rev" jsonschema:"revision the current index was built from"`
-	IndexedAt          time.Time `json:"indexed_at"`
-	PollUpdatesEnabled bool      `json:"poll_updates_enabled"`
-	PushUpdatesEnabled bool      `json:"push_updates_enabled" jsonschema:"whether the reindex tool can queue an update for this repository"`
-}
-
-type ListReposResult struct {
-	Repos []RepoInfo `json:"repos"`
-}
-
-type ListFilesResult struct {
-	Repo      string   `json:"repo"`
-	Rev       string   `json:"rev" jsonschema:"revision the current index was built from"`
-	Pattern   string   `json:"pattern,omitempty"`
-	Total     int      `json:"total" jsonschema:"number of indexed files matching the pattern"`
-	Files     []string `json:"files" jsonschema:"repo-relative paths, sorted"`
-	Truncated bool     `json:"truncated,omitempty" jsonschema:"true if more files matched than were returned"`
+	Query              string        `json:"query,omitempty"`
+	Mode               string        `json:"mode"`
+	ReposSearchedCount int           `json:"repos_searched_count"`
+	ReposSearched      []string      `json:"repos_searched,omitempty"`
+	Results            []RepoMatches `json:"results"`
+	OmittedRepos       []OmittedRepo `json:"omitted_repos,omitempty"`
+	OmittedReposMore   int           `json:"omitted_repos_more,omitempty"`
+	Truncated          bool          `json:"truncated,omitempty"`
+	Stats              *SearchStats  `json:"stats,omitempty"`
+	Notes              []string      `json:"notes,omitempty"`
 }
 
 type ReadFileResult struct {
-	Repo       string `json:"repo"`
-	Path       string `json:"path"`
-	Rev        string `json:"rev"`
-	TotalLines int    `json:"total_lines"`
-	StartLine  int    `json:"start_line"`
-	EndLine    int    `json:"end_line" jsonschema:"last line actually returned"`
-	Content    string `json:"content" jsonschema:"the requested lines joined with newlines, without line numbers"`
-	Truncated  bool   `json:"truncated,omitempty" jsonschema:"true if the range was cut short to bound the output size"`
+	Repo           string `json:"repo"`
+	Path           string `json:"path"`
+	Rev            string `json:"rev"`
+	URL            string `json:"url,omitempty"`
+	TotalLines     int    `json:"total_lines"`
+	StartLine      int    `json:"start_line"`
+	EndLine        int    `json:"end_line"`
+	Content        string `json:"content"`
+	Truncated      bool   `json:"truncated,omitempty"`
+	LinesTruncated int    `json:"lines_truncated,omitempty"`
+}
+
+type RepoInfo struct {
+	Name               string         `json:"name"`
+	DisplayName        string         `json:"display_name,omitempty"`
+	URL                string         `json:"url,omitempty"`
+	Vcs                string         `json:"vcs"`
+	Rev                string         `json:"rev"`
+	IndexedAt          string         `json:"indexed_at,omitempty"`
+	PushUpdatesEnabled bool           `json:"push_updates_enabled,omitempty"`
+	ExcludedFilesCount int            `json:"excluded_files_count,omitempty"`
+	ExclusionReasons   map[string]int `json:"exclusion_reasons,omitempty"`
+}
+
+type ListReposResult struct {
+	Total      int        `json:"total"`
+	Offset     int        `json:"offset"`
+	Limit      int        `json:"limit"`
+	Returned   int        `json:"returned"`
+	Truncated  bool       `json:"truncated,omitempty"`
+	NextOffset int        `json:"next_offset,omitempty"`
+	Repos      []RepoInfo `json:"repos"`
 }
 
 type ReindexResult struct {
-	Queued  []string `json:"queued" jsonschema:"repositories for which an update was queued"`
-	Refused []string `json:"refused,omitempty" jsonschema:"repositories that do not have enable-push-updates set"`
+	Queued  []string `json:"queued"`
+	Refused []string `json:"refused,omitempty"`
 }
 
-// Handler returns an http.Handler serving the MCP endpoint for the given searchers.
+// Handler returns a stateless Streamable HTTP handler serving JSON-RPC MCP
+// responses for the given searchers.
 func Handler(idx map[string]*searcher.Searcher) (http.Handler, error) {
 	srv, err := (&Server{idx: idx}).newServer()
 	if err != nil {
@@ -160,7 +202,8 @@ func Handler(idx map[string]*searcher.Searcher) (http.Handler, error) {
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return srv
 	}, &mcp.StreamableHTTPOptions{
-		SessionTimeout: sessionIdleTimeout,
+		Stateless:    true,
+		JSONResponse: true,
 	}), nil
 }
 
@@ -170,9 +213,9 @@ type SetupOptions struct {
 
 type SetupOption func(*SetupOptions)
 
-func WithPath(path string) SetupOption {
+func WithPath(p string) SetupOption {
 	return func(o *SetupOptions) {
-		o.path = path
+		o.path = p
 	}
 }
 
@@ -195,24 +238,39 @@ func Setup(
 	return nil
 }
 
+func (s *Server) hasPushEnabledRepos() bool {
+	for _, sr := range s.idx {
+		if sr.Repo.PushUpdatesEnabled() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) instructions() string {
-	return strings.Join([]string{
-		"Hound is a trigram-indexed regular-expression code search over these repositories: " +
-			strings.Join(s.repoNames(), ", ") + ".",
-		"Workflow: `search` to find code (RE2 regex; narrow with `files` and `repos`), " +
-			"`read_file` to open a file at specific lines, `list_files` to find files by name, " +
-			"`list_repos` for repository details.",
-		"Searches are fast; prefer several precise searches over one broad one. " +
-			"Paths are always relative to the repository root.",
-		"Indexes refresh automatically; call `reindex` only if a very recent change is missing.",
-	}, "\n")
+	names := s.repoNames()
+	var scope string
+	if len(names) <= maxInlineInstructionRepos {
+		scope = fmt.Sprintf("Hound code search over %d repositories: %s.", len(names), strings.Join(names, ", "))
+	} else {
+		scope = fmt.Sprintf("Hound code search over %d indexed repositories. Use `list_repos` with `pattern` to find repository names.", len(names))
+	}
+	lines := []string{
+		scope,
+		"Tools: `search` (RE2 regex or literal; modes: matches, files, counts, paths; filter with repos, files, exclude_files), `read_file` (read line ranges), `list_repos` (discover repositories).",
+		"Prefer narrow searches; all file paths are repo-relative with forward slashes.",
+	}
+	if s.hasPushEnabledRepos() {
+		lines = append(lines, "Indexes refresh automatically; call `reindex` only when a recent push is missing.")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (s *Server) newServer() (*mcp.Server, error) {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "hound",
 		Title:   "Hound code search",
-		Version: "1",
+		Version: "2",
 	}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
 	})
@@ -222,46 +280,43 @@ func (s *Server) newServer() (*mcp.Server, error) {
 	if err := addTool(srv, &mcp.Tool{
 		Name:        "search",
 		Title:       "Search code",
-		Description: "Regular-expression search across the indexed repositories. Returns matching lines with line numbers and surrounding context, grouped by repository and file. Syntax: RE2 (" + re2SyntaxURL + "). Tips: set literal=true for exact text containing special characters; use files to restrict by path (e.g. \\.py$); use repos to restrict to specific repositories.",
+		Description: "Search code or file paths across indexed repositories using RE2 regex or literal text. Modes: matches (line-numbered hunks), files (matching paths), counts (per-repo totals), paths (cross-repo filename search).",
 		Annotations: ro,
+	}, func(schema *jsonschema.Schema) {
+		if prop := schema.Properties["mode"]; prop != nil {
+			prop.Enum = []any{"matches", "files", "counts", "paths"}
+		}
 	}, s.search); err != nil {
-		return nil, err
-	}
-
-	if err := addTool(srv, &mcp.Tool{
-		Name:        "list_repos",
-		Title:       "List repositories",
-		Description: "List every indexed repository with its name, source url, vcs, indexed revision and index time.",
-		Annotations: ro,
-	}, s.listRepos); err != nil {
-		return nil, err
-	}
-
-	if err := addTool(srv, &mcp.Tool{
-		Name:        "list_files",
-		Title:       "List files",
-		Description: "List the indexed file paths of one repository, optionally filtered by a regular expression on the path. Useful for locating a file by name.",
-		Annotations: ro,
-	}, s.listFiles); err != nil {
 		return nil, err
 	}
 
 	if err := addTool(srv, &mcp.Tool{
 		Name:        "read_file",
 		Title:       "Read file",
-		Description: "Return the contents of an indexed file (as of the last index), optionally limited to a line range.",
+		Description: "Read lines from an indexed file (default 250 lines). Reports exclusion reason when a file was skipped during indexing.",
 		Annotations: ro,
-	}, s.readFile); err != nil {
+	}, nil, s.readFile); err != nil {
 		return nil, err
 	}
 
 	if err := addTool(srv, &mcp.Tool{
-		Name:        "reindex",
-		Title:       "Reindex repositories",
-		Description: "Ask hound to re-scan repositories for changes now instead of waiting for the next poll. Returns immediately; the index swaps in once the rebuild finishes. Only works for repositories configured with enable-push-updates.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(false), IdempotentHint: true},
-	}, s.reindex); err != nil {
+		Name:        "list_repos",
+		Title:       "List repositories",
+		Description: "List or filter indexed repositories with pagination (substring match on name, display_name, or url).",
+		Annotations: ro,
+	}, nil, s.listRepos); err != nil {
 		return nil, err
+	}
+
+	if s.hasPushEnabledRepos() {
+		if err := addTool(srv, &mcp.Tool{
+			Name:        "reindex",
+			Title:       "Reindex repositories",
+			Description: "Queue immediate reindexing for push-enabled repositories. Requires explicit repos or all=true when >20 repositories are configured.",
+			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(false), IdempotentHint: true},
+		}, nil, s.reindex); err != nil {
+			return nil, err
+		}
 	}
 
 	return srv, nil
@@ -276,16 +331,41 @@ func (s *Server) repoNames() []string {
 	return names
 }
 
-func (s *Server) resolveRepos(repos []string) ([]string, error) {
+// resolveRepos trims, deduplicates, validates wildcards, and resolves repo names.
+// Returns (resolvedNames, explicitFilter, error).
+func (s *Server) resolveRepos(repos []string) ([]string, bool, error) {
 	if len(repos) == 0 {
-		return s.repoNames(), nil
+		return s.repoNames(), false, nil
 	}
-	var out, unknown []string
-	for _, r := range repos {
-		r = strings.TrimSpace(r)
-		if r == "" || r == "*" {
-			return s.repoNames(), nil
+
+	hasWildcard := false
+	seen := make(map[string]struct{}, len(repos))
+	var explicit []string
+	for _, raw := range repos {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			continue
 		}
+		if r == "*" {
+			hasWildcard = true
+			continue
+		}
+		if _, dup := seen[r]; dup {
+			continue
+		}
+		seen[r] = struct{}{}
+		explicit = append(explicit, r)
+	}
+
+	if hasWildcard && len(explicit) > 0 {
+		return nil, false, fmt.Errorf("invalid repos: cannot mix wildcard \"*\" with specific repository names (%s)", strings.Join(explicit, ", "))
+	}
+	if hasWildcard || len(explicit) == 0 {
+		return s.repoNames(), false, nil
+	}
+
+	var out, unknown []string
+	for _, r := range explicit {
 		if s.idx[r] == nil {
 			unknown = append(unknown, r)
 			continue
@@ -293,54 +373,254 @@ func (s *Server) resolveRepos(repos []string) ([]string, error) {
 		out = append(out, r)
 	}
 	if len(unknown) > 0 {
-		return nil, fmt.Errorf("unknown repositories: %s (known: %s)",
-			strings.Join(unknown, ", "), strings.Join(s.repoNames(), ", "))
+		return nil, false, s.unknownReposError(unknown)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, true, nil
 }
 
 func (s *Server) repo(name string) (*searcher.Searcher, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("repo is required")
+	}
 	sr := s.idx[name]
 	if sr == nil {
-		return nil, fmt.Errorf("unknown repository %q (known: %s)", name, strings.Join(s.repoNames(), ", "))
+		return nil, s.unknownReposError([]string{name})
 	}
 	return sr, nil
 }
 
-func clamp(v, min, max, def int) int {
+func (s *Server) unknownReposError(unknown []string) error {
+	known := s.repoNames()
+	shown := unknown
+	extra := 0
+	if len(shown) > maxFuzzySuggestions {
+		extra = len(shown) - maxFuzzySuggestions
+		shown = shown[:maxFuzzySuggestions]
+	}
+
+	suggestions := suggestRepos(shown[0], known, maxFuzzySuggestions)
+	var b strings.Builder
+	if len(unknown) == 1 {
+		fmt.Fprintf(&b, "unknown repository %q", shown[0])
+	} else {
+		fmt.Fprintf(&b, "unknown repositories: %s", strings.Join(shown, ", "))
+		if extra > 0 {
+			fmt.Fprintf(&b, " (and %d more)", extra)
+		}
+	}
+	if len(suggestions) > 0 {
+		fmt.Fprintf(&b, ". Did you mean: %s?", strings.Join(suggestions, ", "))
+	}
+	fmt.Fprintf(&b, " Use list_repos with pattern to search %d repositories", len(known))
+	return errors.New(b.String())
+}
+
+type scoredRepo struct {
+	name  string
+	score int
+	dist  int
+}
+
+func suggestRepos(query string, known []string, limit int) []string {
+	if len(known) == 0 || limit <= 0 {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	qTokens := splitRepoTokens(q)
+
+	scored := make([]scoredRepo, 0, len(known))
+	for _, name := range known {
+		c := strings.ToLower(name)
+		dist := levenshtein(q, c)
+		score := 0
+		switch {
+		case c == q:
+			score = 1000
+		case strings.HasPrefix(c, q) || strings.HasPrefix(q, c):
+			score = 500
+		case strings.Contains(c, q) || strings.Contains(q, c):
+			score = 300
+		}
+		if len(qTokens) > 0 {
+			cTokens := splitRepoTokens(c)
+			for _, qt := range qTokens {
+				for _, ct := range cTokens {
+					if qt == ct {
+						score += 120
+						break
+					}
+					if strings.Contains(ct, qt) || strings.Contains(qt, ct) {
+						score += 60
+						break
+					}
+				}
+			}
+		}
+		// Reward small edit distance relative to length.
+		maxLen := max(len(q), len(c))
+		if maxLen > 0 {
+			sim := (maxLen - dist) * 100 / maxLen
+			if sim > 0 {
+				score += sim
+			}
+		}
+		scored = append(scored, scoredRepo{name: name, score: score, dist: dist})
+	}
+
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		if scored[i].dist != scored[j].dist {
+			return scored[i].dist < scored[j].dist
+		}
+		return scored[i].name < scored[j].name
+	})
+
+	n := min(limit, len(scored))
+	out := make([]string, n)
+	for i := range n {
+		out[i] = scored[i].name
+	}
+	return out
+}
+
+func splitRepoTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == '.' || r == ' '
+	})
+}
+
+func levenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
+func clamp(v, lo, hi, def int) int {
 	if v == 0 {
 		return def
 	}
-	if v < min {
-		return min
+	if v < lo {
+		return lo
 	}
-	if v > max {
-		return max
+	if v > hi {
+		return hi
 	}
 	return v
 }
 
-type repoResult struct {
-	name string
-	res  *index.SearchResponse
-	err  error
+func invalidRegexError(param, pattern string, err error) error {
+	hint := "use RE2 regular expression syntax (not shell globs)"
+	if param == "files" || param == "exclude_files" {
+		hint += `, e.g. "\.go$" or "^src/" instead of "*.go"`
+	} else {
+		hint += ` or set literal=true for exact text`
+	}
+	return fmt.Errorf("invalid %s regexp %q: %v (%s)", param, pattern, err, hint)
 }
 
-func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, args SearchArgs) (*mcp.CallToolResult, SearchResult, error) {
-	var out SearchResult
-	if strings.TrimSpace(args.Query) == "" {
-		return nil, out, fmt.Errorf("query is required")
+func textResult(text string, out any) (*mcp.CallToolResult, any, error) {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}, out, nil
+}
+
+func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, args SearchArgs) (*mcp.CallToolResult, any, error) {
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	if mode == "" {
+		mode = "matches"
+	}
+	switch mode {
+	case "matches", "files", "counts", "paths":
+	default:
+		return nil, nil, fmt.Errorf("invalid mode %q: must be one of matches, files, counts, paths", args.Mode)
 	}
 
-	repos, err := s.resolveRepos(args.Repos)
+	if args.FileOffset < 0 {
+		return nil, nil, fmt.Errorf("file_offset must be >= 0")
+	}
+
+	if mode != "paths" && strings.TrimSpace(args.Query) == "" {
+		return nil, nil, fmt.Errorf("query is required unless mode is \"paths\"")
+	}
+
+	repos, explicitRepos, err := s.resolveRepos(args.Repos)
 	if err != nil {
-		return nil, out, err
+		return nil, nil, err
+	}
+
+	if mode == "paths" {
+		return s.searchPaths(ctx, args, repos, explicitRepos)
+	}
+
+	// Pre-compile query, files, and exclude_files BEFORE fanning out across repos
+	// so invalid patterns produce an actionable parameter-specific error instead
+	// of blaming an arbitrary repository.
+	patForRe := args.Query
+	if args.Literal {
+		patForRe = regexp.QuoteMeta(args.Query)
+	}
+	compiledPattern := index.GetRegexpPattern(patForRe, args.IgnoreCase)
+	if _, err := csregexp.Compile(compiledPattern); err != nil {
+		return nil, nil, invalidRegexError("query", args.Query, err)
+	}
+	matchRe, err := regexp.Compile(compiledPattern)
+	if err != nil {
+		return nil, nil, invalidRegexError("query", args.Query, err)
+	}
+	if args.Files != "" {
+		if _, err := csregexp.Compile(args.Files); err != nil {
+			return nil, nil, invalidRegexError("files", args.Files, err)
+		}
+	}
+	if args.ExcludeFiles != "" {
+		if _, err := csregexp.Compile(args.ExcludeFiles); err != nil {
+			return nil, nil, invalidRegexError("exclude_files", args.ExcludeFiles, err)
+		}
 	}
 
 	linesOfContext := defaultContext
 	if args.Context != nil {
 		linesOfContext = max(0, min(*args.Context, maxContext))
+	}
+	if mode != "matches" {
+		linesOfContext = 0
+	}
+
+	maxFiles := clamp(args.MaxFiles, 1, maxMaxFiles, defaultMaxFiles)
+	maxMatches := clamp(args.MaxMatches, 1, maxMaxMatches, defaultMaxMatches)
+	excludeAutoGen := true
+	if args.ExcludeAutoGenerated != nil {
+		excludeAutoGen = *args.ExcludeAutoGenerated
+	}
+
+	perRepoLimit := min(maxFiles+args.FileOffset+50, 500)
+	if mode == "counts" && !excludeAutoGen {
+		perRepoLimit = 1
 	}
 
 	opt := index.SearchOptions{
@@ -349,77 +629,726 @@ func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest, args Search
 		LinesOfContext:    uint(linesOfContext),
 		FileRegexp:        args.Files,
 		ExcludeFileRegexp: args.ExcludeFiles,
-		Limit:             clamp(args.MaxFiles, 1, maxMaxFiles, defaultMaxFiles),
-		MaxResults:        clamp(args.MaxMatches, 1, maxMaxMatches, defaultMaxMatches),
+		Limit:             perRepoLimit,
+		MaxResults:        perRepoMaxResults,
 	}
 
-	ch := make(chan repoResult, len(repos))
-	for _, name := range repos {
-		go func(name string) {
-			res, err := s.idx[name].Search(args.Query, &opt)
-			ch <- repoResult{name, res, err}
-		}(name)
-	}
-
-	results := map[string]*index.SearchResponse{}
-	for range repos {
-		r := <-ch
-		if r.err != nil {
-			return nil, out, searchError(r.name, r.err)
+	startedAt := time.Now()
+	responses, err := searcher.SearchAll(ctx, args.Query, &opt, repos, s.idx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, err
 		}
-		if r.res != nil && len(r.res.Matches) > 0 {
-			results[r.name] = r.res
+		var rse *searcher.RepoSearchError
+		if errors.As(err, &rse) {
+			return nil, nil, searchError(rse.Repo, rse.Err)
 		}
+		return nil, nil, err
 	}
+	elapsed := time.Since(startedAt)
 
-	out = SearchResult{Query: args.Query, ReposSearched: repos, Results: []RepoMatches{}}
+	totalFilesOpened := 0
+	candidates := make([]repoCandidate, 0, len(responses))
+	autoGenSkipped := 0
 
-	searchBytes := 0
-	truncated := false
-	for _, name := range repos {
-		res := results[name]
-		if res == nil {
+	for _, rr := range responses {
+		if rr.Response == nil {
+			continue
+		}
+		totalFilesOpened += rr.Response.FilesOpened
+		if rr.Response.FilesWithMatch == 0 {
 			continue
 		}
 
-		rm := RepoMatches{
-			Repo:             name,
-			Rev:              res.Revision,
-			FilesWithMatches: res.FilesWithMatch,
-			Files:            make([]FileMatches, 0, len(res.Matches)),
+		var handWritten, autoGen []*index.FileMatch
+		for _, fm := range rr.Response.Matches {
+			if fm.AutoGenerated {
+				if excludeAutoGen {
+					autoGenSkipped++
+					continue
+				}
+				autoGen = append(autoGen, fm)
+			} else {
+				handWritten = append(handWritten, fm)
+			}
 		}
 
-		for _, fm := range res.Matches {
-			if searchBytes > maxSearchBytes {
-				truncated = true
-				break
-			}
-			name := filepath.ToSlash(fm.Filename)
-			f := FileMatches{Path: name, AutoGenerated: fm.AutoGenerated, Matches: make([]Match, 0, len(fm.Matches))}
-			for _, m := range fm.Matches {
-				f.Matches = append(f.Matches, Match{Line: m.LineNumber, Text: m.Line, Before: m.Before, After: m.After})
-			}
-			rm.Files = append(rm.Files, f)
+		ordered := make([]*index.FileMatch, 0, len(handWritten)+len(autoGen))
+		ordered = append(ordered, handWritten...)
+		ordered = append(ordered, autoGen...)
 
-			// Bound the structured payload independently of its text representation.
-			encoded, err := json.Marshal(f)
-			if err != nil {
-				return nil, out, fmt.Errorf("marshaling search result: %w", err)
-			}
-			searchBytes += len(encoded)
+		filesWithMatch := rr.Response.FilesWithMatch
+		if excludeAutoGen && len(ordered) == 0 && len(rr.Response.Matches) > 0 {
+			// All sampled files in this repo were auto-generated.
+			continue
 		}
-		out.Results = append(out.Results, rm)
-		if res.FilesWithMatch > len(rm.Files) {
-			out.Notes = append(out.Notes, fmt.Sprintf("%s: only %d of %d matching files returned (raise max_files or narrow with files).",
-				name, len(rm.Files), res.FilesWithMatch))
+		if excludeAutoGen && len(rr.Response.Matches) > len(ordered) {
+			// Adjust reported count by the auto-generated files dropped from the sample.
+			dropped := len(rr.Response.Matches) - len(ordered)
+			filesWithMatch = max(len(ordered), filesWithMatch-dropped)
 		}
-		if truncated {
-			out.Notes = append(out.Notes, "Output truncated: narrow the search with files, repos or a more specific query.")
-			break
+
+		candidates = append(candidates, repoCandidate{
+			name:           rr.Repo,
+			rev:            rr.Response.Revision,
+			filesWithMatch: filesWithMatch,
+			files:          ordered,
+		})
+	}
+
+	out := SearchResult{
+		Query:              args.Query,
+		Mode:               mode,
+		ReposSearchedCount: len(repos),
+		Results:            []RepoMatches{},
+	}
+	if explicitRepos {
+		out.ReposSearched = repos
+	}
+	if args.IncludeStats {
+		out.Stats = &SearchStats{
+			DurationMs:       elapsed.Milliseconds(),
+			FilesOpened:      totalFilesOpened,
+			ReposWithMatches: len(candidates),
 		}
 	}
 
-	return nil, out, nil
+	if len(candidates) == 0 {
+		var tb strings.Builder
+		fmt.Fprintf(&tb, "No matches for %q across %d repos.", args.Query, len(repos))
+		if autoGenSkipped > 0 {
+			note := fmt.Sprintf("Skipped %d auto-generated files (set exclude_auto_generated=false to include).", autoGenSkipped)
+			out.Notes = append(out.Notes, note)
+			tb.WriteByte(' ')
+			tb.WriteString(note)
+		}
+		if out.Stats != nil {
+			fmt.Fprintf(&tb, " (%dms, %d files opened)", out.Stats.DurationMs, out.Stats.FilesOpened)
+		}
+		return textResult(tb.String(), out)
+	}
+
+	if mode == "counts" {
+		return s.formatCountsResult(out, candidates, maxFiles, args.FileOffset)
+	}
+
+	// Fair cross-repo sampling: round-robin 1 file per repo per round so noisy
+	// early-alphabet repos cannot starve late-alphabet repositories.
+	maxQueueLen := 0
+	for _, c := range candidates {
+		if len(c.files) > maxQueueLen {
+			maxQueueLen = len(c.files)
+		}
+	}
+
+	perRepoFiles := make([][]FileMatches, len(candidates))
+	textBytes := 0
+	estStructBytes := 0
+	skipped := 0
+	filesEmitted := 0
+	truncated := false
+	byteCapHit := false
+
+roundLoop:
+	for round := 0; round < maxQueueLen; round++ {
+		for ci := range candidates {
+			if round >= len(candidates[ci].files) {
+				continue
+			}
+			if skipped < args.FileOffset {
+				skipped++
+				continue
+			}
+			if filesEmitted >= maxFiles {
+				truncated = true
+				break roundLoop
+			}
+
+			c := candidates[ci]
+			fm := c.files[round]
+			relPath := filepath.ToSlash(fm.Filename)
+			sr := s.idx[c.name]
+
+			entry := FileMatches{
+				Path:          relPath,
+				AutoGenerated: fm.AutoGenerated,
+				MatchCount:    len(fm.Matches),
+			}
+			if args.IncludeURLs {
+				firstLine := 0
+				if len(fm.Matches) > 0 {
+					firstLine = fm.Matches[0].LineNumber
+				}
+				entry.URL = sourceURL(sr.Repo, relPath, firstLine, c.rev)
+			}
+
+			if mode == "files" {
+				lineBytes := len(c.name) + len(relPath) + len(entry.URL) + 24
+				if filesEmitted > 0 && (textBytes+lineBytes > maxSearchBytes || textBytes+estStructBytes+lineBytes*2 > maxSearchWireBytes) {
+					truncated = true
+					byteCapHit = true
+					break roundLoop
+				}
+				textBytes += lineBytes
+				estStructBytes += lineBytes + 32
+				perRepoFiles[ci] = append(perRepoFiles[ci], entry)
+				filesEmitted++
+				continue
+			}
+
+			// mode == "matches": merge overlapping context into hunks with a
+			// hard byte cap checked per match.
+			headerCost := len(c.name) + len(relPath) + len(entry.URL) + 24
+			remainingText := maxSearchBytes - textBytes - headerCost
+			remainingWire := (maxSearchWireBytes - textBytes - estStructBytes - headerCost*2) / 2
+			budget := min(remainingText, remainingWire)
+			if filesEmitted > 0 && budget <= 64 {
+				truncated = true
+				byteCapHit = true
+				break roundLoop
+			}
+			if budget < 256 && filesEmitted == 0 {
+				budget = maxSearchBytes - headerCost
+			}
+
+			hunks, usedBytes, moreMatches, hitCap := buildFileHunksBounded(fm.Matches, maxMatches, matchRe, budget)
+			if len(hunks) == 0 && filesEmitted > 0 {
+				truncated = true
+				byteCapHit = true
+				break roundLoop
+			}
+			entry.Hunks = hunks
+			entry.MoreMatches = moreMatches
+			textBytes += headerCost + usedBytes
+			estStructBytes += headerCost + usedBytes + len(hunks)*32 + 48
+			perRepoFiles[ci] = append(perRepoFiles[ci], entry)
+			filesEmitted++
+
+			if hitCap {
+				truncated = true
+				byteCapHit = true
+				break roundLoop
+			}
+		}
+	}
+
+	var omitted []OmittedRepo
+	for ci, c := range candidates {
+		if len(perRepoFiles[ci]) == 0 {
+			omitted = append(omitted, OmittedRepo{
+				Repo:             c.name,
+				FilesWithMatches: c.filesWithMatch,
+			})
+			truncated = true
+			continue
+		}
+		if c.filesWithMatch > len(perRepoFiles[ci]) {
+			truncated = true
+		}
+		out.Results = append(out.Results, RepoMatches{
+			Repo:             c.name,
+			Rev:              c.rev,
+			FilesWithMatches: c.filesWithMatch,
+			Files:            perRepoFiles[ci],
+		})
+	}
+
+	if len(omitted) > 0 {
+		sort.Slice(omitted, func(i, j int) bool {
+			if omitted[i].FilesWithMatches != omitted[j].FilesWithMatches {
+				return omitted[i].FilesWithMatches > omitted[j].FilesWithMatches
+			}
+			return omitted[i].Repo < omitted[j].Repo
+		})
+		if len(omitted) > maxOmittedRepos {
+			out.OmittedReposMore = len(omitted) - maxOmittedRepos
+			omitted = omitted[:maxOmittedRepos]
+		}
+		out.OmittedRepos = omitted
+	}
+
+	out.Truncated = truncated
+	if byteCapHit {
+		out.Notes = append(out.Notes, "Output reached size limit; narrow with repos, files, or a more specific query.")
+	} else if truncated {
+		out.Notes = append(out.Notes, fmt.Sprintf("More matches exist; raise max_files, pass file_offset=%d, or narrow with repos/files.", args.FileOffset+filesEmitted))
+	}
+
+	return textResult(renderSearchText(out), out)
+}
+
+type repoCandidate struct {
+	name           string
+	rev            string
+	filesWithMatch int
+	files          []*index.FileMatch
+}
+
+func (s *Server) formatCountsResult(
+	out SearchResult,
+	candidates []repoCandidate,
+	maxFiles, offset int,
+) (*mcp.CallToolResult, any, error) {
+	sorted := make([]repoCandidate, len(candidates))
+	copy(sorted, candidates)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].filesWithMatch != sorted[j].filesWithMatch {
+			return sorted[i].filesWithMatch > sorted[j].filesWithMatch
+		}
+		return sorted[i].name < sorted[j].name
+	})
+
+	start := min(offset, len(sorted))
+	end := min(start+maxFiles, len(sorted))
+	for _, c := range sorted[start:end] {
+		out.Results = append(out.Results, RepoMatches{
+			Repo:             c.name,
+			Rev:              c.rev,
+			FilesWithMatches: c.filesWithMatch,
+		})
+	}
+	if end < len(sorted) {
+		out.Truncated = true
+		rem := sorted[end:]
+		if len(rem) > maxOmittedRepos {
+			out.OmittedReposMore = len(rem) - maxOmittedRepos
+			rem = rem[:maxOmittedRepos]
+		}
+		for _, c := range rem {
+			out.OmittedRepos = append(out.OmittedRepos, OmittedRepo{
+				Repo:             c.name,
+				FilesWithMatches: c.filesWithMatch,
+			})
+		}
+		out.Notes = append(out.Notes, fmt.Sprintf("Showing %d of %d matching repos; pass file_offset=%d for more.", len(out.Results), len(sorted), end))
+	}
+	return textResult(renderSearchText(out), out)
+}
+
+func (s *Server) searchPaths(
+	ctx context.Context,
+	args SearchArgs,
+	repos []string,
+	explicitRepos bool,
+) (*mcp.CallToolResult, any, error) {
+	startedAt := time.Now()
+	var filesRe, queryRe, excludeRe *regexp.Regexp
+	var err error
+
+	if args.Files != "" {
+		pat := args.Files
+		if args.IgnoreCase {
+			pat = "(?i)" + pat
+		}
+		filesRe, err = regexp.Compile(pat)
+		if err != nil {
+			return nil, nil, invalidRegexError("files", args.Files, err)
+		}
+	}
+	if strings.TrimSpace(args.Query) != "" {
+		pat := args.Query
+		if args.Literal {
+			pat = regexp.QuoteMeta(pat)
+		}
+		if args.IgnoreCase {
+			pat = "(?i)" + pat
+		}
+		queryRe, err = regexp.Compile(pat)
+		if err != nil {
+			return nil, nil, invalidRegexError("query", args.Query, err)
+		}
+	}
+	if args.ExcludeFiles != "" {
+		pat := args.ExcludeFiles
+		if args.IgnoreCase {
+			pat = "(?i)" + pat
+		}
+		excludeRe, err = regexp.Compile(pat)
+		if err != nil {
+			return nil, nil, invalidRegexError("exclude_files", args.ExcludeFiles, err)
+		}
+	}
+
+	maxFiles := clamp(args.MaxFiles, 1, maxMaxFiles, defaultMaxFiles)
+
+	type pathRepo struct {
+		name  string
+		rev   string
+		paths []string
+	}
+	var matchedRepos []pathRepo
+	totalScanned := 0
+
+	for _, name := range repos {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		sr := s.idx[name]
+		allFiles := sr.Files()
+		totalScanned += len(allFiles)
+		var matched []string
+		for _, f := range allFiles {
+			p := filepath.ToSlash(f)
+			if filesRe != nil && !filesRe.MatchString(p) {
+				continue
+			}
+			if queryRe != nil && !queryRe.MatchString(p) {
+				continue
+			}
+			if excludeRe != nil && excludeRe.MatchString(p) {
+				continue
+			}
+			matched = append(matched, p)
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		sort.Strings(matched)
+		matchedRepos = append(matchedRepos, pathRepo{
+			name:  name,
+			rev:   sr.Rev(),
+			paths: matched,
+		})
+	}
+
+	out := SearchResult{
+		Query:              args.Query,
+		Mode:               "paths",
+		ReposSearchedCount: len(repos),
+		Results:            []RepoMatches{},
+	}
+	if explicitRepos {
+		out.ReposSearched = repos
+	}
+	if args.IncludeStats {
+		out.Stats = &SearchStats{
+			DurationMs:       time.Since(startedAt).Milliseconds(),
+			FilesOpened:      totalScanned,
+			ReposWithMatches: len(matchedRepos),
+		}
+	}
+
+	if len(matchedRepos) == 0 {
+		msg := fmt.Sprintf("No matching paths across %d repos.", len(repos))
+		return textResult(msg, out)
+	}
+
+	maxQueueLen := 0
+	for _, mr := range matchedRepos {
+		if len(mr.paths) > maxQueueLen {
+			maxQueueLen = len(mr.paths)
+		}
+	}
+
+	perRepoFiles := make([][]FileMatches, len(matchedRepos))
+	textBytes := 0
+	skipped := 0
+	emitted := 0
+	truncated := false
+
+pathLoop:
+	for round := 0; round < maxQueueLen; round++ {
+		for ci := range matchedRepos {
+			if round >= len(matchedRepos[ci].paths) {
+				continue
+			}
+			if skipped < args.FileOffset {
+				skipped++
+				continue
+			}
+			if emitted >= maxFiles {
+				truncated = true
+				break pathLoop
+			}
+			mr := matchedRepos[ci]
+			p := mr.paths[round]
+			entry := FileMatches{Path: p}
+			if args.IncludeURLs {
+				entry.URL = sourceURL(s.idx[mr.name].Repo, p, 0, mr.rev)
+			}
+			cost := len(mr.name) + len(p) + len(entry.URL) + 12
+			if emitted > 0 && textBytes+cost > maxPathsBytes {
+				truncated = true
+				break pathLoop
+			}
+			textBytes += cost
+			perRepoFiles[ci] = append(perRepoFiles[ci], entry)
+			emitted++
+		}
+	}
+
+	var omitted []OmittedRepo
+	for ci, mr := range matchedRepos {
+		if len(perRepoFiles[ci]) == 0 {
+			omitted = append(omitted, OmittedRepo{
+				Repo:             mr.name,
+				FilesWithMatches: len(mr.paths),
+			})
+			truncated = true
+			continue
+		}
+		if len(mr.paths) > len(perRepoFiles[ci]) {
+			truncated = true
+		}
+		out.Results = append(out.Results, RepoMatches{
+			Repo:             mr.name,
+			Rev:              mr.rev,
+			FilesWithMatches: len(mr.paths),
+			Files:            perRepoFiles[ci],
+		})
+	}
+
+	if len(omitted) > 0 {
+		sort.Slice(omitted, func(i, j int) bool {
+			if omitted[i].FilesWithMatches != omitted[j].FilesWithMatches {
+				return omitted[i].FilesWithMatches > omitted[j].FilesWithMatches
+			}
+			return omitted[i].Repo < omitted[j].Repo
+		})
+		if len(omitted) > maxOmittedRepos {
+			out.OmittedReposMore = len(omitted) - maxOmittedRepos
+			omitted = omitted[:maxOmittedRepos]
+		}
+		out.OmittedRepos = omitted
+	}
+	out.Truncated = truncated
+	if truncated {
+		out.Notes = append(out.Notes, fmt.Sprintf("More paths exist; raise max_files, pass file_offset=%d, or narrow with repos/files.", args.FileOffset+emitted))
+	}
+
+	return textResult(renderSearchText(out), out)
+}
+
+type hunkLine struct {
+	lineNum int
+	text    string
+	isMatch bool
+}
+
+// buildFileHunksBounded merges overlapping/adjacent context windows into
+// line-numbered hunks, slices lines > maxMatchLineChars centered on the match,
+// and enforces budget bytes per match.
+func buildFileHunksBounded(
+	matches []*index.Match,
+	maxMatches int,
+	matchRe *regexp.Regexp,
+	budget int,
+) (hunks []SearchHunk, usedBytes int, moreMatches int, hitCap bool) {
+	total := len(matches)
+	limit := min(total, maxMatches)
+
+	lineMap := make(map[int]*hunkLine, limit*4)
+	accepted := 0
+
+	for i := 0; i < limit; i++ {
+		m := matches[i]
+		startBefore := m.LineNumber - len(m.Before)
+
+		type pendingLine struct {
+			num     int
+			text    string
+			isMatch bool
+		}
+		pending := make([]pendingLine, 0, len(m.Before)+1+len(m.After))
+		for j, b := range m.Before {
+			pending = append(pending, pendingLine{num: startBefore + j, text: b, isMatch: false})
+		}
+		pending = append(pending, pendingLine{num: m.LineNumber, text: m.Line, isMatch: true})
+		for j, a := range m.After {
+			pending = append(pending, pendingLine{num: m.LineNumber + 1 + j, text: a, isMatch: false})
+		}
+
+		// Compute exact incremental byte cost for lines not yet emitted.
+		addedBytes := 0
+		for _, pl := range pending {
+			if _, exists := lineMap[pl.num]; exists {
+				continue
+			}
+			sliced := sliceLineCentered(pl.text, matchRe, pl.isMatch, maxMatchLineChars)
+			addedBytes += len(sliced) + 10 // line number, separator, newline
+		}
+
+		if accepted > 0 && usedBytes+addedBytes > budget {
+			hitCap = true
+			break
+		}
+
+		for _, pl := range pending {
+			if existing, exists := lineMap[pl.num]; exists {
+				if pl.isMatch && !existing.isMatch {
+					existing.isMatch = true
+					existing.text = sliceLineCentered(pl.text, matchRe, true, maxMatchLineChars)
+				}
+				continue
+			}
+			lineMap[pl.num] = &hunkLine{
+				lineNum: pl.num,
+				text:    sliceLineCentered(pl.text, matchRe, pl.isMatch, maxMatchLineChars),
+				isMatch: pl.isMatch,
+			}
+		}
+		usedBytes += addedBytes
+		accepted++
+	}
+
+	if accepted == 0 {
+		return nil, 0, total, hitCap
+	}
+
+	nums := make([]int, 0, len(lineMap))
+	for num := range lineMap {
+		nums = append(nums, num)
+	}
+	sort.Ints(nums)
+
+	var current *SearchHunk
+	for _, num := range nums {
+		hl := lineMap[num]
+		sep := "-"
+		if hl.isMatch {
+			sep = ":"
+		}
+		formatted := fmt.Sprintf("%d%s %s", hl.lineNum, sep, hl.text)
+		if current == nil || hl.lineNum > current.EndLine+1 {
+			if current != nil {
+				hunks = append(hunks, *current)
+			}
+			current = &SearchHunk{
+				StartLine: hl.lineNum,
+				EndLine:   hl.lineNum,
+				Lines:     []string{formatted},
+			}
+		} else {
+			current.EndLine = hl.lineNum
+			current.Lines = append(current.Lines, formatted)
+		}
+	}
+	if current != nil {
+		hunks = append(hunks, *current)
+	}
+
+	return hunks, usedBytes, total - accepted, hitCap
+}
+
+// sliceLineCentered keeps lines <= maxChars untouched and slices longer lines
+// into a UTF-8-safe window centered around the first match (or prefix for
+// context lines).
+func sliceLineCentered(line string, matchRe *regexp.Regexp, isMatch bool, maxChars int) string {
+	if len(line) <= maxChars {
+		return line
+	}
+	runes := []rune(line)
+	if len(runes) <= maxChars {
+		return line
+	}
+	if maxChars <= 6 {
+		return string(runes[:maxChars])
+	}
+
+	if isMatch && matchRe != nil {
+		if loc := matchRe.FindStringIndex(line); loc != nil {
+			centerByte := (loc[0] + loc[1]) / 2
+			center := utf8.RuneCountInString(line[:centerByte])
+			inner := maxChars - 6 // reserve room for leading/trailing "..."
+			start := max(0, center-inner/2)
+			end := start + inner
+			if end > len(runes) {
+				end = len(runes)
+				start = max(0, end-inner)
+			}
+			var b strings.Builder
+			if start > 0 {
+				b.WriteString("...")
+			}
+			b.WriteString(string(runes[start:end]))
+			if end < len(runes) {
+				b.WriteString("...")
+			}
+			return b.String()
+		}
+	}
+
+	return string(runes[:maxChars-3]) + "..."
+}
+
+func renderSearchText(res SearchResult) string {
+	var b strings.Builder
+	switch res.Mode {
+	case "counts":
+		fmt.Fprintf(&b, "Counts for %q (%d repos searched):\n", res.Query, res.ReposSearchedCount)
+		for _, rm := range res.Results {
+			fmt.Fprintf(&b, "- %s: %d files\n", rm.Repo, rm.FilesWithMatches)
+		}
+	case "files", "paths":
+		if res.Mode == "paths" {
+			fmt.Fprintf(&b, "Matching paths (%d repos searched):\n", res.ReposSearchedCount)
+		} else {
+			fmt.Fprintf(&b, "Matching files for %q (%d repos searched):\n", res.Query, res.ReposSearchedCount)
+		}
+		for _, rm := range res.Results {
+			fmt.Fprintf(&b, "\n[%s] (%d matching files)\n", rm.Repo, rm.FilesWithMatches)
+			for _, f := range rm.Files {
+				b.WriteString(f.Path)
+				if f.MatchCount > 0 {
+					fmt.Fprintf(&b, " (%d matches)", f.MatchCount)
+				}
+				if f.AutoGenerated {
+					b.WriteString(" [generated]")
+				}
+				if f.URL != "" {
+					fmt.Fprintf(&b, " %s", f.URL)
+				}
+				b.WriteByte('\n')
+			}
+		}
+	default:
+		fmt.Fprintf(&b, "Matches for %q (%d repos searched):\n", res.Query, res.ReposSearchedCount)
+		for _, rm := range res.Results {
+			fmt.Fprintf(&b, "\n=== %s (%d files with matches) ===\n", rm.Repo, rm.FilesWithMatches)
+			for _, f := range rm.Files {
+				fmt.Fprintf(&b, "## %s", f.Path)
+				if f.AutoGenerated {
+					b.WriteString(" [generated]")
+				}
+				if f.URL != "" {
+					fmt.Fprintf(&b, " (%s)", f.URL)
+				}
+				b.WriteByte('\n')
+				for hi, h := range f.Hunks {
+					if hi > 0 {
+						b.WriteString("--\n")
+					}
+					for _, l := range h.Lines {
+						b.WriteString(l)
+						b.WriteByte('\n')
+					}
+				}
+				if f.MoreMatches > 0 {
+					fmt.Fprintf(&b, "... +%d more matches in %s\n", f.MoreMatches, f.Path)
+				}
+			}
+		}
+	}
+
+	if len(res.OmittedRepos) > 0 {
+		b.WriteString("\nOmitted matching repos:\n")
+		for _, or := range res.OmittedRepos {
+			fmt.Fprintf(&b, "- %s (%d files)\n", or.Repo, or.FilesWithMatches)
+		}
+		if res.OmittedReposMore > 0 {
+			fmt.Fprintf(&b, "... and %d more repos\n", res.OmittedReposMore)
+		}
+	}
+
+	if res.Stats != nil {
+		fmt.Fprintf(&b, "\nStats: %dms, %d files opened, %d repos with matches\n",
+			res.Stats.DurationMs, res.Stats.FilesOpened, res.Stats.ReposWithMatches)
+	}
+	for _, note := range res.Notes {
+		fmt.Fprintf(&b, "Note: %s\n", note)
+	}
+
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // publicURL returns the repository url unless it points at the server's own
@@ -432,9 +1361,53 @@ func publicURL(u string) string {
 	return u
 }
 
-// searchError reports a failed search. Regexp errors are useful to the agent
-// and carry no paths, so they pass through; anything that touched the
-// filesystem is logged on the server and reported generically.
+var sshRepoRe = regexp.MustCompile(`^(?:ssh://)?(?:git|hg)@([^:/]+)(?::([0-9]+))?[:/](.+?)(?:\.git)?$`)
+
+func sourceURL(repo *config.Repo, filePath string, line int, rev string) string {
+	if repo == nil {
+		return ""
+	}
+	pub := publicURL(repo.Url)
+	if pub == "" {
+		return ""
+	}
+	u := strings.TrimSuffix(pub, ".git")
+	if m := sshRepoRe.FindStringSubmatch(pub); m != nil {
+		host, port, repoPath := m[1], m[2], m[3]
+		if port != "" {
+			u = "https://" + host + ":" + port + "/" + repoPath
+		} else {
+			u = "https://" + host + "/" + repoPath
+		}
+	}
+	base := "{url}/blob/{rev}/{path}{anchor}"
+	anchorTpl := "#L{line}"
+	if repo.UrlPattern != nil {
+		if repo.UrlPattern.BaseUrl != "" {
+			base = repo.UrlPattern.BaseUrl
+		}
+		if repo.UrlPattern.Anchor != "" {
+			anchorTpl = repo.UrlPattern.Anchor
+		}
+	}
+	anchor := ""
+	if line > 0 {
+		anchor = strings.NewReplacer(
+			"{line}", fmt.Sprintf("%d", line),
+			"{filename}", path.Base(filePath),
+		).Replace(anchorTpl)
+	}
+	return strings.NewReplacer(
+		"{url}", u,
+		"{path}", filePath,
+		"{rev}", rev,
+		"{anchor}", anchor,
+	).Replace(base)
+}
+
+// searchError reports a failed search. Regexp errors carry no server paths, so
+// they pass through; anything that touched the filesystem is logged on the
+// server and reported generically.
 func searchError(repo string, err error) error {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
@@ -444,76 +1417,213 @@ func searchError(repo string, err error) error {
 	return fmt.Errorf("search failed in %s: %s", repo, err)
 }
 
-func (s *Server) listRepos(ctx context.Context, _ *mcp.CallToolRequest, _ ListReposArgs) (*mcp.CallToolResult, ListReposResult, error) {
-	out := ListReposResult{Repos: []RepoInfo{}}
-	for _, name := range s.repoNames() {
+func (s *Server) listRepos(ctx context.Context, _ *mcp.CallToolRequest, args ListReposArgs) (*mcp.CallToolResult, any, error) {
+	if args.Offset < 0 {
+		return nil, nil, fmt.Errorf("offset must be >= 0")
+	}
+	limit := clamp(args.Limit, 1, maxListReposLimit, defaultListReposLimit)
+	pat := strings.ToLower(strings.TrimSpace(args.Pattern))
+
+	allNames := s.repoNames()
+	matching := make([]string, 0, len(allNames))
+	for _, name := range allNames {
+		if pat == "" {
+			matching = append(matching, name)
+			continue
+		}
+		sr := s.idx[name]
+		pub := publicURL(sr.Repo.Url)
+		if strings.Contains(strings.ToLower(name), pat) ||
+			strings.Contains(strings.ToLower(sr.Repo.DisplayName), pat) ||
+			strings.Contains(strings.ToLower(pub), pat) {
+			matching = append(matching, name)
+		}
+	}
+
+	out := ListReposResult{
+		Total:  len(matching),
+		Offset: args.Offset,
+		Limit:  limit,
+		Repos:  []RepoInfo{},
+	}
+
+	var tb strings.Builder
+	start := min(args.Offset, len(matching))
+	end := min(start+limit, len(matching))
+
+	bytesUsed := 0
+	for i := start; i < end; i++ {
+		name := matching[i]
 		sr := s.idx[name]
 		info := RepoInfo{
 			Name:               name,
+			DisplayName:        sr.Repo.DisplayName,
 			URL:                publicURL(sr.Repo.Url),
 			Vcs:                sr.Repo.Vcs,
 			Rev:                sr.Rev(),
-			IndexedAt:          sr.IndexedAt(),
-			PollUpdatesEnabled: sr.Repo.PollUpdatesEnabled(),
+			IndexedAt:          sr.IndexedAt().UTC().Format(time.RFC3339),
 			PushUpdatesEnabled: sr.Repo.PushUpdatesEnabled(),
 		}
+		if args.IncludeExclusions {
+			count, reasons := readExclusionSummary(sr)
+			info.ExcludedFilesCount = count
+			info.ExclusionReasons = reasons
+		}
+
+		line := formatRepoLine(info)
+		estStruct := len(info.Name) + len(info.DisplayName) + len(info.URL) + len(info.Rev) + len(info.IndexedAt) + 64
+		if len(info.ExclusionReasons) > 0 {
+			estStruct += len(info.ExclusionReasons) * 40
+		}
+		if len(out.Repos) > 0 && bytesUsed+len(line)+estStruct > maxListReposBytes {
+			out.Truncated = true
+			break
+		}
+		bytesUsed += len(line) + estStruct
 		out.Repos = append(out.Repos, info)
+		tb.WriteString(line)
+		tb.WriteByte('\n')
 	}
-	return nil, out, nil
+
+	out.Returned = len(out.Repos)
+	if start+out.Returned < out.Total {
+		out.Truncated = true
+		out.NextOffset = start + out.Returned
+	}
+
+	var header strings.Builder
+	if out.Total == 0 {
+		header.WriteString("No repositories matched.")
+	} else {
+		fmt.Fprintf(&header, "Repositories (%d-%d of %d", start+1, start+out.Returned, out.Total)
+		if out.Truncated {
+			fmt.Fprintf(&header, ", next_offset=%d", out.NextOffset)
+		}
+		header.WriteString("):\n")
+		header.WriteString(strings.TrimRight(tb.String(), "\n"))
+	}
+
+	return textResult(header.String(), out)
 }
 
-func (s *Server) listFiles(ctx context.Context, _ *mcp.CallToolRequest, args ListFilesArgs) (*mcp.CallToolResult, ListFilesResult, error) {
-	var out ListFilesResult
-	sr, err := s.repo(args.Repo)
-	if err != nil {
-		return nil, out, err
+func formatRepoLine(info RepoInfo) string {
+	var b strings.Builder
+	b.WriteString("- ")
+	b.WriteString(info.Name)
+	if info.DisplayName != "" && info.DisplayName != info.Name {
+		fmt.Fprintf(&b, " (%s)", info.DisplayName)
 	}
-
-	limit := clamp(args.Max, 1, maxListFiles, defaultListFiles)
-
-	var re *regexp.Regexp
-	if args.Pattern != "" {
-		re, err = regexp.Compile(args.Pattern)
-		if err != nil {
-			return nil, out, fmt.Errorf("invalid pattern: %s", err)
-		}
+	shortRev := info.Rev
+	if len(shortRev) > 12 {
+		shortRev = shortRev[:12]
 	}
-
-	files := sr.Files()
-	for i, f := range files {
-		files[i] = filepath.ToSlash(f)
+	fmt.Fprintf(&b, " [%s %s]", info.Vcs, shortRev)
+	if info.URL != "" {
+		b.WriteByte(' ')
+		b.WriteString(info.URL)
 	}
-	sort.Strings(files)
-	out = ListFilesResult{Repo: args.Repo, Rev: sr.Rev(), Pattern: args.Pattern, Files: []string{}}
-	for _, f := range files {
-		if re != nil && !re.MatchString(f) {
-			continue
-		}
-		out.Total++
-		if len(out.Files) < limit {
-			out.Files = append(out.Files, f)
-		}
+	if info.PushUpdatesEnabled {
+		b.WriteString(" [push]")
 	}
-	out.Truncated = out.Total > len(out.Files)
-
-	return nil, out, nil
+	if info.ExcludedFilesCount > 0 {
+		fmt.Fprintf(&b, " [excluded: %d]", info.ExcludedFilesCount)
+	}
+	return b.String()
 }
 
-func (s *Server) readFile(ctx context.Context, _ *mcp.CallToolRequest, args ReadFileArgs) (*mcp.CallToolResult, ReadFileResult, error) {
-	var out ReadFileResult
+func readExclusionSummary(sr *searcher.Searcher) (int, map[string]int) {
+	raw, err := sr.ReadExcludedFiles()
+	if err != nil || len(raw) == 0 {
+		return 0, nil
+	}
+	var excluded []index.ExcludedFile
+	if err := json.Unmarshal(raw, &excluded); err != nil || len(excluded) == 0 {
+		return 0, nil
+	}
+	reasons := make(map[string]int)
+	for _, ef := range excluded {
+		reasons[ef.Reason]++
+	}
+	return len(excluded), reasons
+}
+
+func findExcludedReason(sr *searcher.Searcher, cleanPath string) (string, bool) {
+	raw, err := sr.ReadExcludedFiles()
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	var excluded []index.ExcludedFile
+	if err := json.Unmarshal(raw, &excluded); err != nil {
+		return "", false
+	}
+	norm := path.Clean(cleanPath)
+	for _, ef := range excluded {
+		p := filepath.ToSlash(ef.Filename)
+		if p == cleanPath || path.Clean(p) == norm {
+			return ef.Reason, true
+		}
+	}
+	return "", false
+}
+
+func normalizeRepoPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	for {
+		if trimmed, ok := strings.CutPrefix(p, "./"); ok {
+			p = trimmed
+		} else if trimmed, ok := strings.CutPrefix(p, "/"); ok {
+			p = trimmed
+		} else {
+			break
+		}
+	}
+	return p
+}
+
+func (s *Server) readFile(ctx context.Context, _ *mcp.CallToolRequest, args ReadFileArgs) (*mcp.CallToolResult, any, error) {
 	sr, err := s.repo(args.Repo)
 	if err != nil {
-		return nil, out, err
+		return nil, nil, err
 	}
-	if args.Path == "" {
-		return nil, out, fmt.Errorf("path is required")
+	cleanPath := normalizeRepoPath(args.Path)
+	if cleanPath == "" {
+		return nil, nil, fmt.Errorf("path is required")
 	}
 
-	data, err := sr.ReadFile(args.Path)
+	data, err := sr.ReadFile(cleanPath)
 	if err != nil {
-		// Any failure to open is reported the same way so that probing the
-		// server filesystem through this tool reveals nothing.
-		return nil, out, fmt.Errorf("%s is not in the index for %s (binary, ignored, or wrong path; try list_files)", args.Path, args.Repo)
+		if reason, ok := findExcludedReason(sr, cleanPath); ok {
+			return nil, nil, fmt.Errorf("%s is excluded from the index for %s: %s", cleanPath, args.Repo, reason)
+		}
+		// Any other failure to open is reported generically so probing the
+		// server filesystem reveals nothing.
+		return nil, nil, fmt.Errorf("%s is not in the index for %s (wrong path or not indexed; try search with mode=\"paths\")", cleanPath, args.Repo)
+	}
+
+	rev := sr.Rev()
+	normPath := path.Clean(cleanPath)
+	fileURL := ""
+	if args.IncludeURL {
+		fileURL = sourceURL(sr.Repo, normPath, max(args.StartLine, 1), rev)
+	}
+
+	// Empty 0-byte file: valid read with total_lines=0 and empty content.
+	if len(data) == 0 {
+		out := ReadFileResult{
+			Repo:       args.Repo,
+			Path:       normPath,
+			Rev:        rev,
+			URL:        fileURL,
+			TotalLines: 0,
+			StartLine:  0,
+			EndLine:    0,
+			Content:    "",
+		}
+		header := fmt.Sprintf("%s:%s (0 lines, empty file)", args.Repo, normPath)
+		if fileURL != "" {
+			header += " " + fileURL
+		}
+		return textResult(header, out)
 	}
 
 	lines := strings.Split(string(data), "\n")
@@ -523,42 +1633,100 @@ func (s *Server) readFile(ctx context.Context, _ *mcp.CallToolRequest, args Read
 	total := len(lines)
 
 	start := max(args.StartLine, 1)
-	end := args.EndLine
-	if end < 1 || end > total {
-		end = total
-	}
 	if start > total {
-		return nil, out, fmt.Errorf("start_line %d is past the end of the file (%d lines)", start, total)
+		return nil, nil, fmt.Errorf("start_line %d is past the end of the file (%d lines)", start, total)
+	}
+
+	end := args.EndLine
+	explicitEnd := end >= 1
+	if !explicitEnd {
+		end = start + defaultReadLines - 1
 	}
 	if end < start {
-		return nil, out, fmt.Errorf("end_line %d is before start_line %d", end, start)
+		return nil, nil, fmt.Errorf("end_line %d is before start_line %d", end, start)
+	}
+	if end > total {
+		end = total
 	}
 
-	out = ReadFileResult{Repo: args.Repo, Path: path.Clean(args.Path), Rev: sr.Rev(), TotalLines: total, StartLine: start}
+	lineNumbers := true
+	if args.LineNumbers != nil {
+		lineNumbers = *args.LineNumbers
+	}
+
+	out := ReadFileResult{
+		Repo:       args.Repo,
+		Path:       normPath,
+		Rev:        rev,
+		URL:        fileURL,
+		TotalLines: total,
+		StartLine:  start,
+	}
 
 	var content strings.Builder
+	linesTruncated := 0
+	hitByteCap := false
 	n := start
 	for ; n <= end; n++ {
-		if content.Len() > maxReadBytes {
-			out.Truncated = true
+		line := lines[n-1]
+		if len(line) > maxReadLineChars {
+			if runes := []rune(line); len(runes) > maxReadLineChars {
+				line = string(runes[:maxReadLineChars]) + "... [truncated]"
+				linesTruncated++
+			}
+		}
+		var formatted string
+		if lineNumbers {
+			formatted = fmt.Sprintf("%d: %s", n, line)
+		} else {
+			formatted = line
+		}
+		extra := len(formatted)
+		if content.Len() > 0 {
+			extra++ // newline
+		}
+		if content.Len() > 0 && content.Len()+extra > maxReadBytes {
+			hitByteCap = true
 			break
 		}
-		content.WriteString(lines[n-1])
-		content.WriteByte('\n')
+		if content.Len() > 0 {
+			content.WriteByte('\n')
+		}
+		content.WriteString(formatted)
 	}
-	out.EndLine = n - 1
-	out.Content = strings.TrimSuffix(content.String(), "\n")
 
-	return nil, out, nil
+	out.EndLine = n - 1
+	out.Content = content.String()
+	out.LinesTruncated = linesTruncated
+	out.Truncated = hitByteCap || (!explicitEnd && out.EndLine < total)
+
+	var text strings.Builder
+	fmt.Fprintf(&text, "%s:%s lines %d-%d of %d", args.Repo, normPath, out.StartLine, out.EndLine, out.TotalLines)
+	if fileURL != "" {
+		fmt.Fprintf(&text, " (%s)", fileURL)
+	}
+	if out.Truncated {
+		fmt.Fprintf(&text, " [truncated; next start_line=%d]", out.EndLine+1)
+	}
+	if linesTruncated > 0 {
+		fmt.Fprintf(&text, " [%d lines clipped to %d chars]", linesTruncated, maxReadLineChars)
+	}
+	text.WriteByte('\n')
+	text.WriteString(out.Content)
+
+	return textResult(text.String(), out)
 }
 
-func (s *Server) reindex(ctx context.Context, _ *mcp.CallToolRequest, args ReindexArgs) (*mcp.CallToolResult, ReindexResult, error) {
-	out := ReindexResult{Queued: []string{}}
-	repos, err := s.resolveRepos(args.Repos)
+func (s *Server) reindex(ctx context.Context, _ *mcp.CallToolRequest, args ReindexArgs) (*mcp.CallToolResult, any, error) {
+	repos, explicit, err := s.resolveRepos(args.Repos)
 	if err != nil {
-		return nil, out, err
+		return nil, nil, err
+	}
+	if !explicit && len(s.idx) > maxInlineInstructionRepos && !args.All {
+		return nil, nil, fmt.Errorf("refusing to reindex all %d repositories: specify repos or set all=true", len(s.idx))
 	}
 
+	out := ReindexResult{Queued: []string{}}
 	for _, name := range repos {
 		if s.idx[name].Update() {
 			out.Queued = append(out.Queued, name)
@@ -567,5 +1735,15 @@ func (s *Server) reindex(ctx context.Context, _ *mcp.CallToolRequest, args Reind
 		}
 	}
 
-	return nil, out, nil
+	var b strings.Builder
+	fmt.Fprintf(&b, "Queued reindex for %d repositories", len(out.Queued))
+	if len(out.Queued) > 0 && len(out.Queued) <= 20 {
+		fmt.Fprintf(&b, ": %s", strings.Join(out.Queued, ", "))
+	}
+	if len(out.Refused) > 0 {
+		fmt.Fprintf(&b, ". Refused %d repositories without push updates enabled", len(out.Refused))
+	}
+	b.WriteByte('.')
+
+	return textResult(b.String(), out)
 }
