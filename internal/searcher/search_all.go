@@ -3,11 +3,37 @@ package searcher
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/hound-search/hound/internal/index"
 )
+
+type SearchMetrics struct {
+	Requests      uint64
+	Errors        uint64
+	FilesOpened   uint64
+	DurationNanos uint64
+}
+
+var (
+	searchRequests      atomic.Uint64
+	searchErrors        atomic.Uint64
+	searchFilesOpened   atomic.Uint64
+	searchDurationNanos atomic.Uint64
+)
+
+// Metrics returns cumulative search counters across all search endpoints.
+func Metrics() SearchMetrics {
+	return SearchMetrics{
+		Requests:      searchRequests.Load(),
+		Errors:        searchErrors.Load(),
+		FilesOpened:   searchFilesOpened.Load(),
+		DurationNanos: searchDurationNanos.Load(),
+	}
+}
 
 type RepoSearchResult struct {
 	Repo     string
@@ -35,7 +61,14 @@ func SearchAll(
 	repos []string,
 	idx map[string]*Searcher,
 ) ([]RepoSearchResult, error) {
+	startedAt := time.Now()
+	searchRequests.Add(1)
+	defer func() {
+		searchDurationNanos.Add(uint64(time.Since(startedAt)))
+	}()
+
 	if err := ctx.Err(); err != nil {
+		searchErrors.Add(1)
 		return nil, err
 	}
 
@@ -54,8 +87,14 @@ func SearchAll(
 		}
 
 		if err := g.Wait(); err != nil {
+			searchErrors.Add(1)
 			return nil, err
 		}
 	}
+	var opened uint64
+	for _, r := range responses {
+		opened += uint64(r.Response.FilesOpened)
+	}
+	searchFilesOpened.Add(opened)
 	return responses, nil
 }

@@ -71,6 +71,7 @@ type Config struct {
 	Repos                 map[string]*Repo          `json:"repos"`
 	MaxConcurrentIndexers int                       `json:"max-concurrent-indexers"`
 	HealthCheckURI        string                    `json:"health-check-uri"`
+	MetricsURI            string                    `json:"metrics-uri"`
 	VCSConfigMessages     map[string]*SecretMessage `json:"vcs-config"`
 	ResultLimit           int                       `json:"result-limit"`
 	GitHubWebhookSecret   string                    `json:"github-webhook-secret"`

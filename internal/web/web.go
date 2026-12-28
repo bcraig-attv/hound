@@ -33,6 +33,7 @@ type Server struct {
 	status func() *searcher.Status
 
 	mux *http.ServeMux
+	idx map[string]*searcher.Searcher
 	lck sync.RWMutex
 }
 
@@ -62,6 +63,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.cfg.MetricsURI != "" && r.URL.Path == s.cfg.MetricsURI {
+		s.serveMetrics(w)
+		return
+	}
+
 	s.lck.RLock()
 	defer s.lck.RUnlock()
 	if m := s.mux; m != nil {
@@ -76,10 +82,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) serveWith(m *http.ServeMux) {
+func (s *Server) serveWith(m *http.ServeMux, idx map[string]*searcher.Searcher) {
 	s.lck.Lock()
 	defer s.lck.Unlock()
 	s.mux = m
+	s.idx = idx
 }
 
 // Start creates a new server that will immediately start handling HTTP traffic.
@@ -130,7 +137,7 @@ func (s *Server) ServeWithIndex(
 		&service{idx: idx, cfg: s.cfg})
 	connecthttp.Mount(m, rpc)
 
-	s.serveWith(m)
+	s.serveWith(m, idx)
 
 	return <-s.ch
 }
