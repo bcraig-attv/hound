@@ -7,19 +7,16 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// addTool retains the SDK's inferred contracts while avoiding type arrays,
-// which some clients cannot translate to their provider's schema dialect.
-// For example, ListFilesResult.Files is inferred as:
-//
-//	{"type":["null","array"],"items":{"type":"string"}}
-//
-// We expose the equivalent schema:
-//
-//	{"anyOf":[{"type":"null"},{"type":"array"}],"items":{"type":"string"}}
-//
-// This removes the MCP inspector's type-array portability warning without
-// changing nullability or item constraints.
-func addTool[In, Out any](srv *mcp.Server, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) error {
+// addTool registers a typed MCP tool with a portable flat input schema.
+// Output schemas are intentionally omitted from tools/list to keep tool
+// definitions compact while handlers still return both TextContent and
+// StructuredContent.
+func addTool[In any](
+	srv *mcp.Server,
+	tool *mcp.Tool,
+	customize func(*jsonschema.Schema),
+	handler mcp.ToolHandlerFor[In, any],
+) error {
 	input, err := toolSchema[In]()
 	if err != nil {
 		return fmt.Errorf("tool %q input schema: %w", tool.Name, err)
@@ -27,12 +24,14 @@ func addTool[In, Out any](srv *mcp.Server, tool *mcp.Tool, handler mcp.ToolHandl
 	if input.Type != "object" {
 		return fmt.Errorf("tool %q input schema: must have type object", tool.Name)
 	}
-	output, err := toolSchema[Out]()
-	if err != nil {
-		return fmt.Errorf("tool %q output schema: %w", tool.Name, err)
+	if customize != nil {
+		customize(input)
+		if _, err := input.Resolve(&jsonschema.ResolveOptions{ValidateDefaults: true}); err != nil {
+			return fmt.Errorf("tool %q input schema: resolving customized schema: %w", tool.Name, err)
+		}
 	}
 	tool.InputSchema = input
-	tool.OutputSchema = output
+	tool.OutputSchema = nil
 	mcp.AddTool(srv, tool, handler)
 	return nil
 }
@@ -49,6 +48,10 @@ func toolSchema[T any]() (*jsonschema.Schema, error) {
 	return schema, nil
 }
 
+// normalizeSchemaTypes flattens Go-inferred nullable type arrays (such as
+// ["null", "array"] for slices or ["null", "integer"] for *int) into plain
+// single-type schemas and guarantees no anyOf node carries a sibling items.
+// Optionality is already expressed by omitting fields from required.
 func normalizeSchemaTypes(s *jsonschema.Schema) {
 	if s == nil {
 		return
@@ -75,19 +78,46 @@ func normalizeSchemaTypes(s *jsonschema.Schema) {
 	} {
 		normalizeSchemaTypes(child)
 	}
-	if s.Types == nil {
-		return
+
+	if len(s.Types) > 0 {
+		nonNull := make([]string, 0, len(s.Types))
+		for _, typ := range s.Types {
+			if typ != "null" {
+				nonNull = append(nonNull, typ)
+			}
+		}
+		s.Types = nil
+		switch len(nonNull) {
+		case 0:
+			s.Type = "null"
+		case 1:
+			s.Type = nonNull[0]
+		default:
+			branches := make([]*jsonschema.Schema, 0, len(nonNull))
+			for _, typ := range nonNull {
+				branch := &jsonschema.Schema{Type: typ}
+				if typ == "array" && s.Items != nil {
+					branch.Items = s.Items
+				}
+				branches = append(branches, branch)
+			}
+			s.Items = nil
+			if s.AnyOf != nil {
+				s.AllOf = append(s.AllOf, &jsonschema.Schema{AnyOf: branches})
+			} else {
+				s.AnyOf = branches
+			}
+		}
 	}
-	branches := make([]*jsonschema.Schema, 0, len(s.Types))
-	for _, typ := range s.Types {
-		branches = append(branches, &jsonschema.Schema{Type: typ})
-	}
-	s.Types = nil
-	// Keep all other constraints in place. An existing anyOf must remain
-	// conjunctive with the type constraint rather than being overwritten.
-	if s.AnyOf != nil {
-		s.AllOf = append(s.AllOf, &jsonschema.Schema{AnyOf: branches})
-	} else {
-		s.AnyOf = branches
+
+	// Never leave an anyOf node with a sibling items keyword; move items into
+	// any array branch instead.
+	if len(s.AnyOf) > 0 && s.Items != nil {
+		for _, branch := range s.AnyOf {
+			if branch != nil && branch.Type == "array" && branch.Items == nil {
+				branch.Items = s.Items
+			}
+		}
+		s.Items = nil
 	}
 }

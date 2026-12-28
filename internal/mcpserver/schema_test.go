@@ -17,38 +17,49 @@ func TestAddToolSchemaErrors(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"input", addTool(srv, &mcp.Tool{Name: "bad_input"},
-			func(context.Context, *mcp.CallToolRequest, struct{ Value chan int }) (*mcp.CallToolResult, ListFilesResult, error) {
-				return nil, ListFilesResult{}, nil
-			})},
-		{"output", addTool(srv, &mcp.Tool{Name: "bad_output"},
-			func(context.Context, *mcp.CallToolRequest, ListFilesArgs) (*mcp.CallToolResult, chan int, error) {
+		{"bad_chan", addTool(srv, &mcp.Tool{Name: "bad_chan"}, nil,
+			func(context.Context, *mcp.CallToolRequest, struct{ Value chan int }) (*mcp.CallToolResult, any, error) {
 				return nil, nil, nil
 			})},
-		{"input", addTool(srv, &mcp.Tool{Name: "bad_input"},
-			func(context.Context, *mcp.CallToolRequest, string) (*mcp.CallToolResult, ListFilesResult, error) {
-				return nil, ListFilesResult{}, nil
+		{"bad_non_object", addTool(srv, &mcp.Tool{Name: "bad_non_object"}, nil,
+			func(context.Context, *mcp.CallToolRequest, string) (*mcp.CallToolResult, any, error) {
+				return nil, nil, nil
 			})},
 	}
 	for _, tc := range tests {
-		if tc.err == nil || !strings.Contains(tc.err.Error(), `tool "bad_`+tc.name+`" `+tc.name+` schema:`) {
+		if tc.err == nil || !strings.Contains(tc.err.Error(), `tool "`+tc.name+`" input schema:`) {
 			t.Errorf("%s: expected contextual schema error, got %v", tc.name, tc.err)
 		}
 	}
 }
 
-func TestToolSchemasUseSingleTypes(t *testing.T) {
+func TestToolSchemasPortableFlatAndBounded(t *testing.T) {
 	f := setup(t)
 	tools, err := f.sess.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	rawAll, err := json.Marshal(tools.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approxTokens := len(rawAll) / 4
+	if approxTokens >= 2500 {
+		t.Fatalf("tools/list schema too large: %d bytes (~%d tokens), want < 2500 tokens", len(rawAll), approxTokens)
+	}
+
 	var check func(any, string)
 	check = func(value any, path string) {
 		switch v := value.(type) {
 		case map[string]any:
 			if _, ok := v["type"].([]any); ok {
-				t.Errorf("%s.type is an array", path)
+				t.Errorf("%s.type is an array (non-portable)", path)
+			}
+			if _, hasAnyOf := v["anyOf"]; hasAnyOf {
+				if _, hasItems := v["items"]; hasItems {
+					t.Errorf("%s has both anyOf and sibling items (non-portable)", path)
+				}
 			}
 			for key, child := range v {
 				check(child, path+"."+key)
@@ -59,77 +70,67 @@ func TestToolSchemasUseSingleTypes(t *testing.T) {
 			}
 		}
 	}
+
 	for _, tool := range tools.Tools {
-		for name, schema := range map[string]any{"inputSchema": tool.InputSchema, "outputSchema": tool.OutputSchema} {
-			raw, err := json.Marshal(schema)
-			if err != nil {
-				t.Fatal(err)
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value map[string]any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		check(value, tool.Name+".inputSchema")
+
+		if tool.Name == "search" {
+			props, _ := value["properties"].(map[string]any)
+			reposProp, _ := props["repos"].(map[string]any)
+			if reposProp["type"] != "array" {
+				t.Fatalf("search.repos.type = %v, want array", reposProp["type"])
 			}
-			var value any
-			if err := json.Unmarshal(raw, &value); err != nil {
-				t.Fatal(err)
+			if _, hasAnyOf := reposProp["anyOf"]; hasAnyOf {
+				t.Fatalf("search.repos unexpectedly has anyOf: %v", reposProp)
 			}
-			check(value, tool.Name+"."+name)
+			items, _ := reposProp["items"].(map[string]any)
+			if items["type"] != "string" {
+				t.Fatalf("search.repos.items.type = %v, want string", items["type"])
+			}
+			// Optional fields must not appear in required.
+			if req, ok := value["required"].([]any); ok {
+				for _, r := range req {
+					if r == "repos" || r == "files" || r == "context" {
+						t.Errorf("optional field %v unexpectedly in search.required", r)
+					}
+				}
+			}
 		}
 	}
 }
 
-func TestListFilesSchemaPreservesContract(t *testing.T) {
-	schema, err := toolSchema[ListFilesResult]()
-	if err != nil {
-		t.Fatal(err)
+func TestNormalizeTypesFlattensNullableAndMovesItems(t *testing.T) {
+	// Nullable slice -> flat array with items.
+	sliceSchema := &jsonschema.Schema{
+		Types: []string{"null", "array"},
+		Items: &jsonschema.Schema{Type: "string"},
 	}
-	files := schema.Properties["files"]
-	if len(files.AnyOf) != 2 || files.AnyOf[0].Type != "null" || files.AnyOf[1].Type != "array" {
-		t.Fatalf("files schema has unexpected branches: %+v", files)
+	normalizeSchemaTypes(sliceSchema)
+	if sliceSchema.Type != "array" || len(sliceSchema.Types) != 0 || len(sliceSchema.AnyOf) != 0 {
+		t.Fatalf("expected flat array schema, got %+v", sliceSchema)
 	}
-	if files.Description != "repo-relative paths, sorted" || files.Items == nil || files.Items.Type != "string" {
-		t.Fatalf("files schema lost metadata or item constraint: %+v", files)
+	if sliceSchema.Items == nil || sliceSchema.Items.Type != "string" {
+		t.Fatalf("lost items constraint: %+v", sliceSchema)
 	}
-	resolved, err := schema.Resolve(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name  string
-		value string
-		valid bool
-	}{
-		{"null", `{"repo":"demo","rev":"abc","total":0,"files":null}`, true},
-		{"empty", `{"repo":"demo","rev":"abc","total":0,"files":[]}`, true},
-		{"paths", `{"repo":"demo","rev":"abc","total":1,"files":["main.go"]}`, true},
-		{"missing", `{"repo":"demo","rev":"abc","total":0}`, false},
-		{"wrong item", `{"repo":"demo","rev":"abc","total":1,"files":[42]}`, false},
-		{"wrong type", `{"repo":"demo","rev":"abc","total":0,"files":"main.go"}`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var value any
-			if err := json.Unmarshal([]byte(tc.value), &value); err != nil {
-				t.Fatal(err)
-			}
-			if err := resolved.Validate(value); (err == nil) != tc.valid {
-				t.Fatalf("Validate = %v, want valid=%v", err, tc.valid)
-			}
-		})
-	}
-}
 
-func TestNormalizeTypesPreservesAnyOf(t *testing.T) {
-	schema := &jsonschema.Schema{
-		Types: []string{"null", "string"},
-		AnyOf: []*jsonschema.Schema{{Type: "string", Pattern: "^ok$"}},
+	// Multi-type union with items -> items moved inside array branch, no sibling items.
+	unionSchema := &jsonschema.Schema{
+		Types: []string{"string", "array"},
+		Items: &jsonschema.Schema{Type: "string"},
 	}
-	normalizeSchemaTypes(schema)
-	resolved, err := schema.Resolve(nil)
-	if err != nil {
-		t.Fatal(err)
+	normalizeSchemaTypes(unionSchema)
+	if unionSchema.Items != nil {
+		t.Fatalf("union schema still has sibling items: %+v", unionSchema)
 	}
-	if err := resolved.Validate("ok"); err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []any{nil, "bad", 42} {
-		if err := resolved.Validate(value); err == nil {
-			t.Errorf("unexpectedly accepted %v", value)
-		}
+	if len(unionSchema.AnyOf) != 2 || unionSchema.AnyOf[1].Items == nil || unionSchema.AnyOf[1].Items.Type != "string" {
+		t.Fatalf("array branch missing items: %+v", unionSchema.AnyOf)
 	}
 }
