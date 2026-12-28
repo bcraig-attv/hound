@@ -33,6 +33,7 @@ type Searcher struct {
 	updateCh chan time.Time
 
 	shutdownRequested atomic.Bool
+	stopOnce          sync.Once
 	shutdownCh        chan empty
 	doneCh            chan empty
 }
@@ -54,8 +55,13 @@ func makeLimiter(n int) limiter {
 	return limiter(make(chan bool, n))
 }
 
-func (l limiter) Acquire() {
-	l <- true
+func (l limiter) acquire(stop <-chan empty) bool {
+	select {
+	case l <- true:
+		return true
+	case <-stop:
+		return false
+	}
 }
 
 func (l limiter) Release() {
@@ -74,6 +80,32 @@ func (r *foundRefs) claim(url, rev string) *index.IndexRef {
 		}
 	}
 	return nil
+}
+
+// Claim the most recently built unclaimed index for url so warm restarts can
+// serve existing indexes immediately and catch up asynchronously.
+func (r *foundRefs) claimLatest(url string) *index.IndexRef {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	var best *index.IndexRef
+	for _, ref := range r.refs {
+		if r.claimed[ref] || ref.Url != url {
+			continue
+		}
+		if best == nil || ref.Time.After(best.Time) {
+			best = ref
+		}
+	}
+	if best != nil {
+		r.claimed[best] = true
+	}
+	return best
+}
+
+func (r *foundRefs) unclaim(ref *index.IndexRef) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	delete(r.claimed, ref)
 }
 
 /**
@@ -189,10 +221,9 @@ func (s *Searcher) Stop() {
 	// The update loop may be awake for another reason (a poll or a pushed
 	// update) when it reads this flag, so it has to be atomic.
 	s.shutdownRequested.Store(true)
-	select {
-	case s.shutdownCh <- empty{}:
-	default:
-	}
+	s.stopOnce.Do(func() {
+		close(s.shutdownCh)
+	})
 }
 
 // Close stops the searcher and releases its index. Use it where a searcher
@@ -399,9 +430,13 @@ func updateAndReindex(
 	cache repoCache,
 	lim limiter) (string, bool) {
 
-	// acquire a token from the rate limiter
-	lim.Acquire()
+	if !lim.acquire(s.shutdownCh) {
+		return rev, false
+	}
 	defer lim.Release()
+	if s.shutdownRequested.Load() {
+		return rev, false
+	}
 
 	defer cache.lock()()
 	repo := s.Repo
@@ -464,16 +499,28 @@ func buildRepoIndex(dbpath string, repo *config.Repo, cache repoCache, rev strin
 	return idx, poop.Chain(err)
 }
 
-func openRepoIndex(dbpath string, repo *config.Repo, cache repoCache, refs *foundRefs) (*index.Index, error) {
+func openRepoIndex(dbpath string, repo *config.Repo, cache repoCache, refs *foundRefs) (*index.Index, bool, error) {
+	if repo.PollUpdatesEnabled() || repo.PushUpdatesEnabled() {
+		if _, err := os.Stat(cache.dir); err == nil {
+			if ref := refs.claimLatest(repo.Url); ref != nil {
+				idx, err := ref.Open()
+				if err == nil {
+					return idx, true, nil
+				}
+				refs.unclaim(ref)
+			}
+		}
+	}
 	rev, err := cache.wd.PullOrClone(cache.dir, repo.Url)
 	if err != nil {
-		return nil, poop.Chain(err)
+		return nil, false, poop.Chain(err)
 	}
 	if ref := refs.claim(repo.Url, rev); ref != nil {
 		idx, err := ref.Open()
-		return idx, poop.Chain(err)
+		return idx, false, poop.Chain(err)
 	}
-	return buildRepoIndex(dbpath, repo, cache, rev)
+	idx, err := buildRepoIndex(dbpath, repo, cache, rev)
+	return idx, false, poop.Chain(err)
 }
 
 func newSearcher(
@@ -488,7 +535,7 @@ func newSearcher(
 	}
 	defer cache.lock()()
 
-	idx, err := openRepoIndex(dbpath, repo, cache, refs)
+	idx, needsRefresh, err := openRepoIndex(dbpath, repo, cache, refs)
 	if err != nil {
 		return nil, poop.Chain(err)
 	}
@@ -499,13 +546,16 @@ func newSearcher(
 		updateCh:   make(chan time.Time, 1),
 		Repo:       repo,
 		doneCh:     make(chan empty),
-		shutdownCh: make(chan empty, 1),
+		shutdownCh: make(chan empty),
 	}
 
 	go func() {
-
-		// each searcher's poller is held until begin is called.
-		<-s.updateCh
+		select {
+		case <-s.updateCh:
+		case <-s.shutdownCh:
+			s.completeShutdown()
+			return
+		}
 
 		// if all forms of updating are turned off, we're done here.
 		if !repo.PollUpdatesEnabled() && !repo.PushUpdatesEnabled() {
@@ -518,9 +568,13 @@ func newSearcher(
 			delay = time.Duration(repo.MsBetweenPolls) * time.Millisecond
 		}
 
+		first := needsRefresh
 		for {
-			// Wait for a signal to proceed
-			s.waitForUpdate(delay)
+			if first {
+				first = false
+			} else {
+				s.waitForUpdate(delay)
+			}
 
 			if s.shutdownRequested.Load() {
 				s.completeShutdown()
