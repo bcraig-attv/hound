@@ -1,7 +1,6 @@
 package index
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,26 +40,6 @@ func assertLinesMatch(t *testing.T, lines [][]byte, expected []string) {
 				formatLinesFromBytes(lines),
 				formatLines(expected))
 		}
-	}
-}
-
-func GenBuf(n int) []byte {
-	b := make([]byte, n)
-	for i := 0; i < n; i++ {
-		b[i] = byte(i)
-	}
-	return b
-}
-
-func TestFillFrom(t *testing.T) {
-	var g grepper
-	// this is to force buffer growth
-	g.buf = make([]byte, 2)
-
-	d := GenBuf(1024)
-	b, _ := g.fillFrom(bytes.NewBuffer(d))
-	if !bytes.Equal(d, b) {
-		t.Errorf("filled buffer doesn't match original: len=%d & len=%d", len(d), len(b))
 	}
 }
 
@@ -181,9 +160,8 @@ func assertGrepTest(t *testing.T, buf []byte, exp string, expects []*match) {
 		return
 	}
 
-	var g grepper
 	var m []*match
-	if err := g.grep(bytes.NewBuffer(buf), re, 0,
+	if err := grepBytes(buf, re, 0,
 		func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error) {
 			m = append(m, aMatch(string(line), lineno))
 			return true, nil
@@ -236,8 +214,7 @@ func assertContextTest(t *testing.T, buf []byte, exp string, ctx int, expectsBef
 
 	var gotBefore [][][]byte
 	var gotAfter [][][]byte
-	var g grepper
-	if err := g.grep(bytes.NewBuffer(buf), re, ctx,
+	if err := grepBytes(buf, re, ctx,
 		func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error) {
 			gotBefore = append(gotBefore, before)
 			gotAfter = append(gotAfter, after)
