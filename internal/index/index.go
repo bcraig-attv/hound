@@ -266,6 +266,9 @@ func (n *Index) SearchContext(ctx context.Context, pat string, opt *SearchOption
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if opt.MaxResults > 0 && matchesCollected >= opt.MaxResults {
+			break
+		}
 		var matches []*Match
 		name := n.idx.Name(file)
 		hasMatch := false
@@ -277,11 +280,6 @@ func (n *Index) SearchContext(ctx context.Context, pat string, opt *SearchOption
 
 		// reject files that match the exclude file pattern
 		if excludeFre != nil && excludeFre.MatchString(name, true, true) > 0 {
-			continue
-		}
-
-		// if we already have more results than the limit on this index, skip this file
-		if opt.MaxResults > 0 && matchesCollected >= opt.MaxResults {
 			continue
 		}
 

@@ -156,6 +156,41 @@ func TestSearchWithLimits(t *testing.T) {
 	}
 }
 
+func TestSearchStopsEarlyAtMaxResults(t *testing.T) {
+	src := t.TempDir()
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(src, name), []byte("needle\nneedle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref, err := Build(&IndexOptions{}, t.TempDir(), vcs.WalkFiles(src), url, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ref.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	res, err := idx.Search("needle", &SearchOptions{MaxResults: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, fm := range res.Matches {
+		total += len(fm.Matches)
+	}
+	if total != 3 {
+		t.Fatalf("got %d matches, want 3", total)
+	}
+	if res.FilesOpened != 2 {
+		t.Fatalf("FilesOpened = %d, want 2", res.FilesOpened)
+	}
+}
+
 func TestRemove(t *testing.T) {
 	ref, err := buildIndex(url, rev)
 	if err != nil {
