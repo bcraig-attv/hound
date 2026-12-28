@@ -8,7 +8,7 @@ import (
 
 func TestExcludesRejectsInvalidRepo(t *testing.T) {
 	mux := http.NewServeMux()
-	Setup(mux, nil, 0)
+	Setup(mux, nil, 0, "")
 
 	for _, tc := range []struct {
 		name   string

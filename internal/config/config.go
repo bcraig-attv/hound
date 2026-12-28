@@ -69,6 +69,7 @@ type Config struct {
 	HealthCheckURI        string                    `json:"health-check-uri"`
 	VCSConfigMessages     map[string]*SecretMessage `json:"vcs-config"`
 	ResultLimit           int                       `json:"result-limit"`
+	GitHubWebhookSecret   string                    `json:"github-webhook-secret"`
 	MCP                   *MCP                      `json:"mcp"`
 }
 
