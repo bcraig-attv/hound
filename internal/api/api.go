@@ -173,9 +173,9 @@ func Setup(m *http.ServeMux, idx map[string]*searcher.Searcher, defaultMaxResult
 		res.Results = make(map[string]*index.SearchResponse)
 		var filesOpened int
 		for _, result := range results {
+			filesOpened += result.Response.FilesOpened
 			if result.Response.Matches != nil {
 				res.Results[result.Repo] = result.Response
-				filesOpened += result.Response.FilesOpened
 			}
 		}
 		if stats {
