@@ -405,3 +405,56 @@ func TestReadRejectsUnsupportedFormatVersion(t *testing.T) {
 		t.Errorf("got Url=%q Rev=%q, want blank ref so startup reaps legacy index", got.Url, got.Rev)
 	}
 }
+
+func TestExcludePaths(t *testing.T) {
+	src := t.TempDir()
+	files := []string{
+		"main.go",
+		"yarn.lock",
+		"build",
+		"build_dir/out.txt",
+		"vendor/lib.go",
+		"docs/generated/api.md",
+		"docs/readme.md",
+		"fixtures/sample.json",
+		"fixtures/keep.txt",
+	}
+	for _, rel := range files {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("hello world\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref, err := Build(&IndexOptions{
+		ExcludePaths: []string{"vendor/", "build/", "*.lock", "docs/generated", "fixtures/*.json"},
+	}, t.TempDir(), vcs.WalkFiles(src), url, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ref.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	want := []string{
+		"build",
+		filepath.Join("build_dir", "out.txt"),
+		filepath.Join("docs", "readme.md"),
+		filepath.Join("fixtures", "keep.txt"),
+		"main.go",
+	}
+	got := idx.Files()
+	if len(got) != len(want) {
+		t.Fatalf("indexed files = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("indexed files = %q, want %q", got, want)
+		}
+	}
+}
