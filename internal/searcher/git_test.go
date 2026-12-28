@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hound-search/hound/internal/config"
 	"github.com/hound-search/hound/internal/index"
@@ -252,4 +253,65 @@ func TestBareGitRefSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWarmRestartServesExistingIndexAndRefreshesInBackground(t *testing.T) {
+	origin := newGitOrigin(t)
+	putGitFile(t, origin, "a.txt", "first version\n")
+	rev1 := commitGit(t, origin)
+
+	cfg := &config.Config{
+		DbPath:                t.TempDir(),
+		MaxConcurrentIndexers: 2,
+		Repos: map[string]*config.Repo{
+			"git": {
+				Url:               origin,
+				Vcs:               "git",
+				MsBetweenPolls:    60000,
+				EnablePollUpdates: new(true),
+				EnablePushUpdates: new(false),
+			},
+		},
+	}
+
+	s1 := buildGitSearchers(t, cfg)["git"]
+	if s1.Rev() != rev1 {
+		t.Fatalf("initial rev = %s, want %s", s1.Rev(), rev1)
+	}
+	closeGitSearcher(t, s1)
+
+	// Warm restart must succeed and serve the cached index even if origin is unreachable.
+	offline := origin + ".offline"
+	if err := os.Rename(origin, offline); err != nil {
+		t.Fatal(err)
+	}
+	s2 := buildGitSearchers(t, cfg)["git"]
+	if s2.Rev() != rev1 {
+		closeGitSearcher(t, s2)
+		t.Fatalf("offline warm restart rev = %s, want %s", s2.Rev(), rev1)
+	}
+	if got, err := s2.ReadFile("a.txt"); err != nil || string(got) != "first version\n" {
+		closeGitSearcher(t, s2)
+		t.Fatalf("offline warm restart ReadFile = %q, %v", got, err)
+	}
+	closeGitSearcher(t, s2)
+
+	if err := os.Rename(offline, origin); err != nil {
+		t.Fatal(err)
+	}
+	putGitFile(t, origin, "a.txt", "second version\n")
+	rev2 := commitGit(t, origin)
+
+	// Warm restart must serve immediately and catch up asynchronously without waiting MsBetweenPolls.
+	s3 := buildGitSearchers(t, cfg)["git"]
+	defer closeGitSearcher(t, s3)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s3.Rev() == rev2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("background refresh did not advance rev from %s to %s", s3.Rev(), rev2)
 }
