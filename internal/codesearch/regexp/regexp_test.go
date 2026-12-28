@@ -217,3 +217,63 @@ func TestGrep(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteralFastPathMatchesDFA(t *testing.T) {
+	patterns := []string{
+		`(?m)RenderingFieldsProvider`,
+		`(?m)System\.currentTimeMillis\(\)`,
+		`(?m)(RequestMapping|GetMapping)\(.*v1`,
+		`(?m)^func\s+Handle`,
+		`(?m)error$`,
+		`^first`,
+		`last$`,
+		`(?i)(?m)needle`,
+		`(?i)(?m)RenderingFieldsProvider`,
+		`(?i)(?m)seek`,
+		`(?i)(?m)kelvin`,
+		`(?i)(?m)foo_bar`,
+		`(?i)(?m)abab`,
+		`(?i)(?m)sk`,
+		`(?i)(?m)(RequestMapping|GetMapping)\(.*v1`,
+		`(?i)(?m)^func\s+Handle`,
+		`(?m)a`,
+		`(?i)(?m)a`,
+		`(?m)日本語`,
+	}
+	inputs := []string{
+		"",
+		"first line\nmiddle line with RenderingFieldsProvider()\n@GetMapping(\"/api/v1/users\")\nfunc Handle()\nfinal error\nlast",
+		"no match here\n@RequestMapping(\"/api/v2/users\")\nstill no v1 match\n@RequestMapping(\"/api/v1/ok\")\n",
+		"System.currentTimeMillis() at start\n日本語 line\n",
+		"no trailing newline error",
+		"UPPER NEEDLE\nmixed Foo_Bar\nabbbABAB\n",
+		"unicode long s: \u017feek\nunicode kelvin: \u212aelvin\n",
+		"mixed case @getmapping(\"/api/V1/users\")\nFUNC handle()\n",
+	}
+
+	for _, pat := range patterns {
+		re, err := Compile(pat)
+		if err != nil {
+			t.Fatalf("Compile(%q): %v", pat, err)
+		}
+		for _, in := range inputs {
+			b := []byte(in)
+			for _, beginText := range []bool{false, true} {
+				for _, endText := range []bool{false, true} {
+					got := re.Match(b, beginText, endText)
+					want := re.m.match(b, beginText, endText)
+					if got != want {
+						t.Errorf("Match(%q, %q, %v, %v) = %d, want %d (exact=%q req=%q)",
+							pat, in, beginText, endText, got, want, re.exactLit, re.reqLit)
+					}
+					gotS := re.MatchString(in, beginText, endText)
+					wantS := re.m.matchString(in, beginText, endText)
+					if gotS != wantS {
+						t.Errorf("MatchString(%q, %q, %v, %v) = %d, want %d",
+							pat, in, beginText, endText, gotS, wantS)
+					}
+				}
+			}
+		}
+	}
+}
