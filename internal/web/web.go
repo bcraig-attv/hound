@@ -113,7 +113,7 @@ func (s *Server) ServeWithIndex(
 
 	m.Handle("/", assets)
 
-	api.Setup(m, idx, s.cfg.ResultLimit)
+	api.Setup(m, idx, s.cfg.ResultLimit, s.cfg.GitHubWebhookSecret)
 	if mcp := s.cfg.MCP; mcp.IsEnabled() {
 		if err := mcpserver.Setup(
 			m,

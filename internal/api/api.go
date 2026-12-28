@@ -1,9 +1,13 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -16,9 +20,10 @@ import (
 )
 
 const (
-	defaultLinesOfContext uint = 2
-	maxLinesOfContext     uint = 20
-	maxLimit              int  = 100000
+	defaultLinesOfContext uint  = 2
+	maxLinesOfContext     uint  = 20
+	maxLimit              int   = 100000
+	maxWebhookBodyBytes   int64 = 25 << 20
 )
 
 type Stats struct {
@@ -124,7 +129,21 @@ func parseRangeValue(rv string) (int, int) {
 	return b, e
 }
 
-func Setup(m *http.ServeMux, idx map[string]*searcher.Searcher, defaultMaxResults int) {
+func verifyGitHubSignature(body []byte, header, secret string) bool {
+	hexSig, ok := strings.CutPrefix(header, "sha256=")
+	if !ok {
+		return false
+	}
+	got, err := hex.DecodeString(hexSig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+func Setup(m *http.ServeMux, idx map[string]*searcher.Searcher, defaultMaxResults int, webhookSecret string) {
 	m.HandleFunc("/api/v1/repos", func(w http.ResponseWriter, r *http.Request) {
 		res := map[string]*config.Repo{}
 		for name, srch := range idx {
@@ -253,10 +272,30 @@ func Setup(m *http.ServeMux, idx map[string]*searcher.Searcher, defaultMaxResult
 			}
 		}
 
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes+1))
+		if err != nil {
+			writeError(w,
+				errors.New(http.StatusText(http.StatusBadRequest)),
+				http.StatusBadRequest)
+			return
+		}
+		if int64(len(body)) > maxWebhookBodyBytes {
+			writeError(w,
+				errors.New(http.StatusText(http.StatusRequestEntityTooLarge)),
+				http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		if webhookSecret != "" && !verifyGitHubSignature(body, r.Header.Get("X-Hub-Signature-256"), webhookSecret) {
+			writeError(w,
+				errors.New(http.StatusText(http.StatusUnauthorized)),
+				http.StatusUnauthorized)
+			return
+		}
+
 		var h Webhook
 
-		err := json.NewDecoder(r.Body).Decode(&h)
-		if err != nil {
+		if err := json.Unmarshal(body, &h); err != nil {
 			writeError(w,
 				errors.New(http.StatusText(http.StatusBadRequest)),
 				http.StatusBadRequest)

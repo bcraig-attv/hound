@@ -1,11 +1,15 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/hound-search/hound/internal/config"
@@ -60,7 +64,7 @@ func TestSearchStatsCountsOpenedFilesWithoutMatches(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	mux := http.NewServeMux()
-	Setup(mux, map[string]*searcher.Searcher{"demo": s}, 5000)
+	Setup(mux, map[string]*searcher.Searcher{"demo": s}, 5000, "")
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=abcdef&repos=*&stats=true", nil)
@@ -81,5 +85,64 @@ func TestSearchStatsCountsOpenedFilesWithoutMatches(t *testing.T) {
 	}
 	if body.Stats == nil || body.Stats.FilesOpened != 1 {
 		t.Fatalf("Stats = %+v, want FilesOpened=1", body.Stats)
+	}
+}
+
+func signWebhook(body, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(body))
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestGitHubWebhookHMAC(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := searcher.New(t.TempDir(), "org/repo", &config.Repo{
+		Url:               "file://" + src,
+		Vcs:               "local",
+		EnablePollUpdates: new(false),
+		EnablePushUpdates: new(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	payload := `{"repository":{"name":"repo","full_name":"org/repo"}}`
+	unknownPayload := `{"repository":{"name":"missing","full_name":"org/missing"}}`
+	secret := "top-secret"
+
+	for _, tc := range []struct {
+		name   string
+		secret string
+		body   string
+		sig    string
+		want   int
+	}{
+		{"unsigned allowed when secret unset", "", payload, "", http.StatusOK},
+		{"valid signature", secret, payload, signWebhook(payload, secret), http.StatusOK},
+		{"missing signature", secret, payload, "", http.StatusUnauthorized},
+		{"wrong prefix", secret, payload, "sha1=deadbeef", http.StatusUnauthorized},
+		{"invalid hex", secret, payload, "sha256=zzzz", http.StatusUnauthorized},
+		{"wrong secret", secret, payload, signWebhook(payload, "other"), http.StatusUnauthorized},
+		{"tampered body", secret, payload + " ", signWebhook(payload, secret), http.StatusUnauthorized},
+		{"unknown repo rejected before lookup", secret, unknownPayload, "", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			Setup(mux, map[string]*searcher.Searcher{"org/repo": s}, 5000, tc.secret)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/github-webhook", strings.NewReader(tc.body))
+			if tc.sig != "" {
+				req.Header.Set("X-Hub-Signature-256", tc.sig)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.want, rec.Body)
+			}
+		})
 	}
 }
