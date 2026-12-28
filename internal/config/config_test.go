@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -54,5 +55,29 @@ func TestExampleConfigsAreValid(t *testing.T) {
 	_ = json.Unmarshal(vcsConfigBytes, &vcsConfigVals)
 	if detectRef, ok := vcsConfigVals["detect-ref"]; !ok || detectRef.(bool) {
 		t.Error("global detectRef vcs config setting not overriden by repo-level setting")
+	}
+}
+
+func TestExcludePathsValidation(t *testing.T) {
+	writeCfg := func(body string) string {
+		p := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	var valid Config
+	warnings, err := valid.LoadFromFile(writeCfg(`{"repos":{"demo":{"url":"https://example.com/demo.git","exclude-paths":["vendor/","*.lock","docs/gen"]}}}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %+v", warnings)
+	}
+
+	var invalid Config
+	if _, err := invalid.LoadFromFile(writeCfg(`{"repos":{"demo":{"url":"https://example.com/demo.git","exclude-paths":["[unclosed"]}}}`)); err == nil {
+		t.Fatal("expected error for malformed exclude-paths pattern")
 	}
 }
