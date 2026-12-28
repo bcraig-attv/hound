@@ -53,6 +53,8 @@ func (g *GitDriver) CacheVersion() string {
 func gitCommand(dir string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	// Force C locale so git diagnostic checks stay independent of host locale.
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	return cmd
 }
 
@@ -134,21 +136,35 @@ func (g *GitDriver) Clone(dir, url string) (string, error) {
 		}
 		url = abs
 	}
-	if err := os.RemoveAll(staging); err != nil {
-		return "", poop.Chain(err)
+	initAndPull := func(objectFormat string) (string, error) {
+		if err := os.RemoveAll(staging); err != nil {
+			return "", poop.Chain(err)
+		}
+		if err := os.MkdirAll(staging, 0o755); err != nil {
+			return "", poop.Chain(err)
+		}
+		args := []string{"init", "--bare"}
+		if objectFormat != "" {
+			args = append(args, "--object-format="+objectFormat)
+		}
+		if _, err := gitOutput(gitCommand(staging, args...)); err != nil {
+			return "", poop.Chain(err)
+		}
+		if _, err := gitOutput(gitCommand(staging, "remote", "add", "--", "origin", url)); err != nil {
+			return "", poop.Chain(err)
+		}
+		return g.Pull(staging)
 	}
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return "", poop.Chain(err)
-	}
+
 	defer func() { _ = os.RemoveAll(staging) }()
 
-	if _, err := gitOutput(gitCommand(staging, "init", "--bare")); err != nil {
-		return "", poop.Chain(err)
+	// Try default object format first to avoid an extra network round trip on SHA-1 remotes.
+	rev, err := initAndPull("")
+	if err != nil && isMismatchedAlgorithmsError(err) {
+		if format := detectRemoteObjectFormat(parent, url, err); format != "" {
+			rev, err = initAndPull(format)
+		}
 	}
-	if _, err := gitOutput(gitCommand(staging, "remote", "add", "--", "origin", url)); err != nil {
-		return "", poop.Chain(err)
-	}
-	rev, err := g.Pull(staging)
 	if err != nil {
 		return "", poop.Chain(err)
 	}
@@ -156,6 +172,56 @@ func (g *GitDriver) Clone(dir, url string) (string, error) {
 		return "", poop.Chain(err)
 	}
 	return rev, nil
+}
+
+func isMismatchedAlgorithmsError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "mismatched algorithms")
+}
+
+func detectRemoteObjectFormat(dir, url string, pullErr error) string {
+	if pullErr != nil {
+		msg := pullErr.Error()
+		if strings.Contains(msg, "server sha256") {
+			return "sha256"
+		}
+		if strings.Contains(msg, "server sha1") {
+			return "sha1"
+		}
+	}
+	out, err := gitOutput(gitCommand(dir, "ls-remote", "--", url))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		oid := fields[0]
+		if !isHexString(oid) {
+			continue
+		}
+		switch len(oid) {
+		case 64:
+			return "sha256"
+		case 40:
+			return "sha1"
+		}
+	}
+	return ""
+}
+
+func isHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func (g *GitDriver) SpecialFiles() []string { return []string{".git"} }
