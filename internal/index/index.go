@@ -265,7 +265,7 @@ func (n *Index) SearchContext(ctx context.Context, pat string, opt *SearchOption
 		}
 
 		// reject files that match the exclude file pattern
-		if excludeFre != nil && excludeFre.MatchString(name, true, true) > 0 {
+		if excludeFre != nil && excludeFre.MatchString(name, true, true) >= 0 {
 			continue
 		}
 
