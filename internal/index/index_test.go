@@ -46,9 +46,11 @@ func (r fileReaderWithCloseError) Close() error { return r.err }
 
 func TestAddFileToIndexReturnsCloseError(t *testing.T) {
 	dst := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dst, "raw"), 0o755); err != nil {
+	pack, err := createRawPack(dst)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = pack.Close() }()
 	ix := index.Create(filepath.Join(dst, "tri"))
 	defer ix.Close()
 	defer ix.Flush()
@@ -65,7 +67,7 @@ func TestAddFileToIndexReturnsCloseError(t *testing.T) {
 		{name: "read error", reader: iotest.ErrReader(readErr), want: readErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := addFileToIndex(ix, dst, vcs.File{
+			_, err := addFileToIndex(ix, pack, vcs.File{
 				Path: "example.txt",
 				Open: func() (io.ReadCloser, error) {
 					return fileReaderWithCloseError{Reader: tc.reader, err: closeErr}, nil
@@ -267,9 +269,14 @@ func TestReadFileRequiresIndexedName(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = idx.Close() })
 
-	// Rejection for excessive long lines leaves a valid compressed raw copy.
-	if _, err := os.Stat(filepath.Join(ref.Dir(), "raw", "rejected.txt")); err != nil {
+	// Rejected files must not leave bytes behind in raw.dat.
+	wantBytes := int64(len(files["a.txt"]) + len(files["nested/m.txt"]) + len(files["z.txt"]))
+	st, err := os.Stat(filepath.Join(ref.Dir(), rawDataFilename))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if st.Size() != wantBytes {
+		t.Fatalf("raw.dat size = %d, want %d", st.Size(), wantBytes)
 	}
 	for _, name := range idx.Files() {
 		if name == "rejected.txt" {
@@ -284,5 +291,82 @@ func TestReadFileRequiresIndexedName(t *testing.T) {
 		if _, err := idx.ReadFile(name); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("ReadFile(%q) error = %v, want os.ErrNotExist", name, err)
 		}
+	}
+}
+
+func TestRawPackAbortPreservesCommittedFiles(t *testing.T) {
+	src := t.TempDir()
+	// Rejected file exceeds the 64 KiB bufio buffer so abort exercises Seek+Truncate on disk.
+	rejectedLarge := strings.Repeat("x", 100<<10) + "\n"
+	files := map[string]string{
+		"01-before.txt":       "alpha needle\n",
+		"02-rejected-big.txt": rejectedLarge,
+		"03-middle.txt":       "beta needle\n",
+		"04-rejected-sml.txt": strings.Repeat("y", 3000) + "\n",
+		"05-after.txt":        "gamma needle\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref, err := Build(&IndexOptions{}, t.TempDir(), vcs.WalkFiles(src), url, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ref.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	wantNames := []string{"01-before.txt", "03-middle.txt", "05-after.txt"}
+	var wantSize int64
+	for _, name := range wantNames {
+		wantSize += int64(len(files[name]))
+		got, err := idx.ReadFile(name)
+		if err != nil || string(got) != files[name] {
+			t.Fatalf("ReadFile(%q) = %q, %v; want %q", name, got, err, files[name])
+		}
+	}
+	st, err := os.Stat(filepath.Join(ref.Dir(), rawDataFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() != wantSize {
+		t.Fatalf("raw.dat size = %d, want %d", st.Size(), wantSize)
+	}
+
+	res, err := idx.Search("needle", &SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 3 {
+		t.Fatalf("Search matched %d files, want 3", len(res.Matches))
+	}
+}
+
+func TestReadRejectsUnsupportedFormatVersion(t *testing.T) {
+	dir := t.TempDir()
+	legacy := &IndexRef{
+		Url:           url,
+		Rev:           rev,
+		dir:           dir,
+		FormatVersion: 0,
+	}
+	if err := legacy.writeManifest(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Read(dir)
+	if err == nil {
+		t.Fatal("Read() succeeded for legacy format version, want error")
+	}
+	if got.Dir() != dir {
+		t.Errorf("Dir() = %q, want %q", got.Dir(), dir)
+	}
+	if got.Url != "" || got.Rev != "" {
+		t.Errorf("got Url=%q Rev=%q, want blank ref so startup reaps legacy index", got.Url, got.Rev)
 	}
 }

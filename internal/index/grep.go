@@ -2,18 +2,11 @@ package index
 
 import (
 	"bytes"
-	"compress/gzip"
-	"io"
-	"os"
 
 	"github.com/hound-search/hound/internal/codesearch/regexp"
 )
 
 var nl = []byte{'\n'}
-
-type grepper struct {
-	buf []byte
-}
 
 func countLines(b []byte) int {
 	n := 0
@@ -26,45 +19,6 @@ func countLines(b []byte) int {
 		b = b[i+1:]
 	}
 	return n
-}
-
-func (g *grepper) grepFile(filename string, re *regexp.Regexp, nctx int,
-	fn func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error)) error {
-	r, err := os.Open(filename)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = r.Close() }()
-
-	c, err := gzip.NewReader(r)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-
-	return g.grep(c, re, nctx, fn)
-}
-
-func (g *grepper) fillFrom(r io.Reader) ([]byte, error) {
-	if g.buf == nil {
-		g.buf = make([]byte, 1<<20)
-	}
-
-	off := 0
-	for {
-		n, err := io.ReadFull(r, g.buf[off:])
-		if err == io.ErrUnexpectedEOF || err == io.EOF {
-			return g.buf[:off+n], nil
-		} else if err != nil {
-			return nil, err
-		}
-
-		// grow the storage
-		buf := make([]byte, len(g.buf)*2)
-		copy(buf, g.buf)
-		g.buf = buf
-		off += n
-	}
 }
 
 func lastNLines(buf []byte, n int) [][]byte {
@@ -110,20 +64,11 @@ func firstNLines(buf []byte, n int) [][]byte {
 	return r
 }
 
-// Unlike the version in codesearch, this one does not operate on chunks.
-// The downside is that we have to have the whole file in memory to do the
-// grep. Fortunately, we limit the size of files that get indexed anyway.
-// 10M files tend to not be source code.
-func (g *grepper) grep(
-	r io.Reader,
+func grepBytes(
+	buf []byte,
 	re *regexp.Regexp,
 	nctx int,
 	fn func(line []byte, lineno int, before [][]byte, after [][]byte) (bool, error)) error {
-
-	buf, err := g.fillFrom(r)
-	if err != nil {
-		return err
-	}
 
 	lineno := 0
 	for {
