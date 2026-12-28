@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -456,5 +457,81 @@ func TestExcludePaths(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("indexed files = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestSearchExcludeFileRegexp(t *testing.T) {
+	src := t.TempDir()
+	files := []string{
+		"root.go",
+		"keep.go",
+		"foo/bar.go",
+		"nested/foo/baz.go",
+		"nested/skip.go",
+	}
+	for _, name := range files {
+		full := filepath.Join(src, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("needle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref, err := Build(&IndexOptions{}, t.TempDir(), vcs.WalkFiles(src), url, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ref.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	cases := []struct {
+		name    string
+		exclude string
+		want    []string
+	}{
+		{
+			name:    "anchored directory prefix at offset 0",
+			exclude: `^foo/`,
+			want:    []string{"keep.go", "nested/foo/baz.go", "nested/skip.go", "root.go"},
+		},
+		{
+			name:    "exact root filename at offset 0",
+			exclude: `^root\.go$`,
+			want:    []string{"foo/bar.go", "keep.go", "nested/foo/baz.go", "nested/skip.go"},
+		},
+		{
+			name:    "unanchored root filename at offset 0",
+			exclude: `root\.go`,
+			want:    []string{"foo/bar.go", "keep.go", "nested/foo/baz.go", "nested/skip.go"},
+		},
+		{
+			name:    "mid-path match",
+			exclude: `skip\.go$`,
+			want:    []string{"foo/bar.go", "keep.go", "nested/foo/baz.go", "root.go"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := idx.Search("needle", &SearchOptions{
+				ExcludeFileRegexp: tc.exclude,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, fm := range res.Matches {
+				got = append(got, filepath.ToSlash(fm.Filename))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("ExcludeFileRegexp=%q matched %v, want %v", tc.exclude, got, tc.want)
+			}
+		})
 	}
 }
